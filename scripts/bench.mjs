@@ -68,12 +68,35 @@ const { values: args } = parseArgs({
   },
 });
 
-if (args.matrix === 'workflow' || args['fixture-only']) {
+if (args.matrix === 'node-safety' || args.matrix === 'workflow' || args['fixture-only']) {
   if (!args['fixture-only']) {
-    throw new Error('--matrix workflow requires --fixture-only (fail closed: paid live models are disabled).');
+    throw new Error(`--matrix ${args.matrix} requires --fixture-only (fail closed: paid live models are disabled).`);
+  }
+  if (args.matrix === 'node-safety') {
+    const n = process.argv.includes('--n') ? Number(args.n) : 20;
+    let sha = null;
+    try {
+      sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
+    } catch {
+      sha = null;
+    }
+    const report = await bench.runNodeSafetyMatrix({
+      n,
+      runner: 'scripts/bench.mjs --fixture-only --matrix node-safety',
+      deploymentId: process.env.VERCEL_DEPLOYMENT_ID ?? 'local',
+      sha,
+      region: process.env.VERCEL_REGION ?? 'local',
+      note: args.note || undefined,
+      onProgress: (line) => console.log(line),
+    });
+    mkdirSync(args.out, { recursive: true });
+    const file = join(args.out, `node-safety-${report.meta.deploymentId ?? 'local'}-${report.meta.startedAt.replace(/[:.]/g, '-')}.json`);
+    writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
+    console.log(`\n${bench.formatNodeSafetyReport(report)}\n\nwrote ${file}`);
+    process.exit(report.pass ? 0 : 1);
   }
   if (args.matrix !== 'workflow') {
-    throw new Error(`Unsupported --matrix ${JSON.stringify(args.matrix)} (supported: workflow).`);
+    throw new Error(`Unsupported --matrix ${JSON.stringify(args.matrix)} (supported: workflow, node-safety).`);
   }
   const explicitOrigin = process.argv.includes('--origin') ? args.origin : (process.env.BENCH_ORIGIN ?? args.origin);
   const origin = explicitOrigin.replace(/\/+$/, '');

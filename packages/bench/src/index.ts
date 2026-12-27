@@ -9,3 +9,6 @@ export * from './fixture-contract.ts';
 export * from './fixture-model.ts';
 export * from './eve-local.ts';
 export * from './workflow-matrix.ts';
+export * from './blob-store.ts';
+export * from './node-actor.ts';
+export * from './node-safety-matrix.ts';

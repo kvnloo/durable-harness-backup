@@ -1,0 +1,71 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["iad1"],
+  "services": {
+    "gateway": {
+      "root": ".",
+      "runtime": "container",
+      "entrypoint": "apps/node-actor/Dockerfile",
+      "bindings": [
+        {
+          "type": "service",
+          "service": "worker",
+          "format": "url",
+          "env": "NODE_ACTOR_WORKER_URL"
+        }
+      ],
+      "functions": {
+        "apps/node-actor/Dockerfile": {
+          "memory": 1024,
+          "maxDuration": 300
+        }
+      }
+    },
+    "worker": {
+      "root": ".",
+      "runtime": "container",
+      "entrypoint": "apps/node-actor/Dockerfile",
+      "functions": {
+        "apps/node-actor/Dockerfile": {
+          "affinity": {
+            "mode": "strict"
+          },
+          "memory": 1024,
+          "maxDuration": 300
+        }
+      }
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/healthz",
+      "destination": {
+        "service": "worker"
+      }
+    },
+    {
+      "source": "/actors/eve/(.*)",
+      "destination": {
+        "service": "gateway"
+      }
+    },
+    {
+      "source": "/api/bench/n/(.*)",
+      "destination": {
+        "service": "gateway"
+      }
+    },
+    {
+      "source": "/api/bench/t0/(.*)",
+      "destination": {
+        "service": "gateway"
+      }
+    },
+    {
+      "source": "/sessions/(.*)",
+      "destination": {
+        "service": "gateway"
+      }
+    }
+  ]
+}

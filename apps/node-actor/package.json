@@ -1,0 +1,13 @@
+{
+  "name": "durable-harness-node-actor",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Phase 0 PR 2 strict Node Actor container (N) for Vercel Container Runtime (iad1).",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "harness-world-bench": "workspace:*"
+  }
+}

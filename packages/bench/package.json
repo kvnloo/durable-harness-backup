@@ -13,6 +13,9 @@
     "./fixture-contract": "./src/fixture-contract.ts",
     "./fixture-model": "./src/fixture-model.ts",
     "./workflow-matrix": "./src/workflow-matrix.ts",
+    "./blob-store": "./src/blob-store.ts",
+    "./node-actor": "./src/node-actor.ts",
+    "./node-safety-matrix": "./src/node-safety-matrix.ts",
     "./stats": "./src/stats.ts"
   },
   "scripts": {
