@@ -400,15 +400,34 @@ export async function fetchWithBusyRetry(
         }
       }
     }
-    // Never retry if the required wait exceeds the remaining budget: return the intact 503 unread.
+    // Never retry if the required wait already exceeds the remaining budget: return the intact 503 unread.
     if (minDelayMs >= remaining) {
       return { response: res, retries };
     }
-    // Additive positive jitter only (never below the required Retry-After minimum), clamped inside budget.
-    const maxJitter = Math.min(remaining - minDelayMs, Math.max(10, Math.round(minDelayMs * 0.25)));
+    // Buffer the 503 body so the connection is drained before a retry AND we can still return
+    // a readable 503 Response if draining or sleeping exhausts the retry budget.
+    const rawBody = await res.arrayBuffer().catch(() => new ArrayBuffer(0));
+    const rebuildResponse = () =>
+      new Response(rawBody, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: res.headers,
+      });
+
+    const remainingAfterDrain = deadline - performance.now();
+    if (remainingAfterDrain <= 0 || minDelayMs >= remainingAfterDrain) {
+      return { response: rebuildResponse(), retries };
+    }
+    // Additive positive jitter only (never below the required Retry-After minimum), clamped strictly inside remaining budget.
+    const maxJitter = Math.min(
+      Math.max(0, remainingAfterDrain - minDelayMs - 1),
+      Math.max(10, Math.round(minDelayMs * 0.25))
+    );
     const waitMs = Math.round(minDelayMs + rand() * maxJitter);
-    await res.text().catch(() => '');
     if (waitMs > 0) await new Promise<void>((r) => setTimeout(r, waitMs));
+    if (performance.now() >= deadline) {
+      return { response: rebuildResponse(), retries };
+    }
     retries++;
   }
 }

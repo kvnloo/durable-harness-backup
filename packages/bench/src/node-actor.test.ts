@@ -290,6 +290,36 @@ describe('blob-store & node-actor primitives', () => {
     expect(res2.retries).toBe(1);
     expect(res2.response.status).toBe(200);
     expect(elapsedMs).toBeGreaterThanOrEqual(45);
+
+    // Slow 503 body that closes past maxTotalMs must not start a retry and must return a readable 503
+    let slowCalls = 0;
+    const slowResult = await fetchWithBusyRetry(
+      'http://example.invalid/turn',
+      { method: 'POST' },
+      {
+        maxTotalMs: 100,
+        fetch: async () => {
+          slowCalls++;
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              setTimeout(() => {
+                controller.enqueue(new TextEncoder().encode(JSON.stringify({ error: 'slow_503_body' })));
+                controller.close();
+              }, 180);
+            },
+          });
+          return new Response(stream, {
+            status: 503,
+            headers: { 'retry-after': '0', 'content-type': 'application/json' },
+          });
+        },
+      }
+    );
+    expect(slowCalls).toBe(1);
+    expect(slowResult.retries).toBe(0);
+    expect(slowResult.response.status).toBe(503);
+    expect(slowResult.response.bodyUsed).toBe(false);
+    expect(await slowResult.response.json()).toEqual({ error: 'slow_503_body' });
   });
 
   it('passes full node-safety matrix (n=2)', async () => {
