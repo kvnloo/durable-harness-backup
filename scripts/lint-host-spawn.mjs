@@ -49,6 +49,7 @@ export const ALLOW = [
   ['packages/cli-check/', ['child-process', 'process-host'], 'a CI tool that drives every harness (the process ones on ProcessHost) and the stock Workflow CLI against each World; private, never bundled'],
   ['packages/sandbox-host/', ['child-process'], "the demo's brain-in-VM lane (its daemon runs in a VM; local-sandbox.ts is its dev stand-in): hard-wired off, and deleted after launch (docs/workspaces.md §8)"],
   ['apps/durable-ai-sdk/src/crash.ts', ['child-process'], 'the crash drill: a CLI that kills and restarts a child process; not an export'],
+  ['packages/bench/src/node-safety-matrix.ts', ['child-process'], 'local benchmark safety matrix: spawns and SIGKILLs the local Node Actor child process for kill-to-recovery drills; never runs in a Function'],
 ];
 
 /** The only files that may name the brand's minter (rule `machine-brand`). */
