@@ -58,8 +58,16 @@ export interface WorkflowMatrixSample {
   readonly toolCalls: number;
   /** Distinct Vercel Workflow step IDs observed in this turn (0 for local `L`). */
   readonly workflowSteps: number;
-  /** Number of model calls executed with `workflowAttempt > 1` (replay indicator). */
-  readonly replayCount: number;
+  /** Distinct `(workflowStepId, workflowAttempt)` step retries with `attempt > 1`. */
+  readonly retriedSteps: number;
+  /** Total model calls that ran inside a retried step (`attempt > 1`). */
+  readonly replayedModelCalls: number;
+  /** Per-step retry evidence separating step retries from calls re-executed within each retried step. */
+  readonly stepRetryDetails: readonly {
+    readonly stepId: string;
+    readonly maxAttempt: number;
+    readonly callsInRetriedStep: number;
+  }[];
   readonly callerProcessNonces: readonly string[];
   readonly fixtureProcessNonces: readonly string[];
   readonly warmHit: boolean;
@@ -84,8 +92,12 @@ export interface WorkflowMatrixCellSummary {
   readonly reconnectVerifiedCount: number;
   readonly workflowStepsP50: number;
   readonly workflowStepsMax: number;
-  readonly totalReplays: number;
+  readonly totalRetriedSteps: number;
+  readonly totalReplayedModelCalls: number;
+  /** Stats across all successful samples (warm + cold). */
   readonly stats: Record<string, Summary>;
+  /** Stats restricted strictly to warm successful samples (`warmHit === true`). */
+  readonly warmStats: Record<string, Summary>;
 }
 
 export interface PairedBootstrapDiff {
@@ -100,13 +112,17 @@ export interface PairedBootstrapDiff {
   readonly ratio?: { readonly ratio: number; readonly lo: number; readonly hi: number };
 }
 
+export type GateCheckStatus = 'pass' | 'fail' | 'insufficient_data';
+
 export interface WorkflowMatrixGateCheck {
   readonly lane: 'W1' | 'W4';
+  readonly status: GateCheckStatus;
   readonly meetsAllWarmTargets: boolean;
   readonly checks: readonly {
     readonly name: string;
     readonly measured: string;
     readonly target: string;
+    readonly status: GateCheckStatus;
     readonly pass: boolean;
   }[];
 }
@@ -297,7 +313,27 @@ async function runSingleSample(args: {
     for (const n of callerProcessNonces) args.seenCallerNonces.add(n);
 
     const stepIds = new Set(modelSpans.map((s) => s.workflowStepId).filter((id): id is string => typeof id === 'string' && id.length > 0));
-    const replayCount = modelSpans.filter((s) => typeof s.workflowAttempt === 'number' && s.workflowAttempt > 1).length;
+    const retriedStepAttempts = new Set<string>();
+    const retriedByStep = new Map<string, { maxAttempt: number; callsInRetriedStep: number }>();
+    let replayedModelCalls = 0;
+    for (const s of modelSpans) {
+      if (typeof s.workflowAttempt === 'number' && s.workflowAttempt > 1) {
+        replayedModelCalls++;
+        const sid = s.workflowStepId && s.workflowStepId.length > 0 ? s.workflowStepId : `unknown_step_${s.callIndex}`;
+        retriedStepAttempts.add(`${sid}#${s.workflowAttempt}`);
+        const prev = retriedByStep.get(sid);
+        retriedByStep.set(sid, {
+          maxAttempt: Math.max(prev?.maxAttempt ?? 0, s.workflowAttempt),
+          callsInRetriedStep: (prev?.callsInRetriedStep ?? 0) + 1,
+        });
+      }
+    }
+    const retriedSteps = retriedStepAttempts.size;
+    const stepRetryDetails = [...retriedByStep.entries()].map(([stepId, info]) => ({
+      stepId,
+      maxAttempt: info.maxAttempt,
+      callsInRetriedStep: info.callsInRetriedStep,
+    }));
 
     let reconnectVerified = true;
     if (args.verifyReconnect && args.client.verifyReconnect) {
@@ -344,7 +380,9 @@ async function runSingleSample(args: {
       modelCalls: modelSpans.length,
       toolCalls: toolSpans.length,
       workflowSteps: stepIds.size,
-      replayCount,
+      retriedSteps,
+      replayedModelCalls,
+      stepRetryDetails,
       callerProcessNonces,
       fixtureProcessNonces,
       warmHit,
@@ -368,7 +406,9 @@ async function runSingleSample(args: {
       modelCalls: 0,
       toolCalls: 0,
       workflowSteps: 0,
-      replayCount: 0,
+      retriedSteps: 0,
+      replayedModelCalls: 0,
+      stepRetryDetails: [],
       callerProcessNonces: [],
       fixtureProcessNonces: [],
       warmHit: false,
@@ -434,15 +474,21 @@ export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise
       for (const lane of lanes) {
         const cellSamples = samples.filter((s) => s.cadence === cadence && s.caseName === caseName && s.lane === lane);
         const okSamples = cellSamples.filter((s) => !s.error);
-        const metricKeys = [...new Set(okSamples.flatMap((s) => Object.keys(s.metrics)))];
-        const stats: Record<string, Summary> = {};
-        for (const key of metricKeys) {
-          const vals = okSamples
-            .map((s) => (s.metrics as Record<string, number | undefined>)[key])
-            .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
-          const sum = summarizeWithP95(vals);
-          if (sum) stats[key] = sum;
-        }
+        const warmOkSamples = okSamples.filter((s) => s.warmHit);
+        const summarizeMetricMap = (subset: readonly WorkflowMatrixSample[]) => {
+          const metricKeys = [...new Set(subset.flatMap((s) => Object.keys(s.metrics)))];
+          const out: Record<string, Summary> = {};
+          for (const key of metricKeys) {
+            const vals = subset
+              .map((s) => (s.metrics as Record<string, number | undefined>)[key])
+              .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+            const sum = summarizeWithP95(vals);
+            if (sum) out[key] = sum;
+          }
+          return out;
+        };
+        const stats = summarizeMetricMap(okSamples);
+        const warmStats = summarizeMetricMap(warmOkSamples);
         const stepsSorted = okSamples.map((s) => s.workflowSteps).sort((a, b) => a - b);
         summaries.push({
           lane,
@@ -453,20 +499,22 @@ export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise
           failures: cellSamples.length - okSamples.length,
           retries: cellSamples.reduce((a, s) => a + s.retries, 0),
           timeouts: cellSamples.filter((s) => s.timedOut).length,
-          warmHits: okSamples.filter((s) => s.warmHit).length,
+          warmHits: warmOkSamples.length,
           uniqueCallerNonces: new Set(okSamples.flatMap((s) => s.callerProcessNonces)).size,
           uniqueFixtureNonces: new Set(okSamples.flatMap((s) => s.fixtureProcessNonces)).size,
           reconnectVerifiedCount: okSamples.filter((s) => s.reconnectVerified).length,
           workflowStepsP50: stepsSorted.length ? Math.round(quantile(stepsSorted, 0.5)) : 0,
           workflowStepsMax: stepsSorted.length ? stepsSorted.at(-1)! : 0,
-          totalReplays: okSamples.reduce((a, s) => a + s.replayCount, 0),
+          totalRetriedSteps: okSamples.reduce((a, s) => a + s.retriedSteps, 0),
+          totalReplayedModelCalls: okSamples.reduce((a, s) => a + s.replayedModelCalls, 0),
           stats,
+          warmStats,
         });
       }
     }
   }
 
-  // Paired 95% bootstrap CIs across matched rounds.
+  // Paired 95% bootstrap CIs across matched warm rounds (excludes cold boots).
   const paired: PairedBootstrapDiff[] = [];
   const pairSpecs: readonly [WorkflowMatrixLane, WorkflowMatrixLane][] = [
     ['W1', 'L'],
@@ -483,8 +531,8 @@ export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise
           const pairs: [number, number][] = [];
           const diffs: number[] = [];
           for (let r = 0; r < n; r++) {
-            const a = samples.find((s) => s.cadence === cadence && s.caseName === caseName && s.round === r && s.lane === target && !s.error);
-            const b = samples.find((s) => s.cadence === cadence && s.caseName === caseName && s.round === r && s.lane === baseline && !s.error);
+            const a = samples.find((s) => s.cadence === cadence && s.caseName === caseName && s.round === r && s.lane === target && !s.error && s.warmHit);
+            const b = samples.find((s) => s.cadence === cadence && s.caseName === caseName && s.round === r && s.lane === baseline && !s.error && s.warmHit);
             const va = (a?.metrics as Record<string, number | undefined> | undefined)?.[metric];
             const vb = (b?.metrics as Record<string, number | undefined> | undefined)?.[metric];
             if (typeof va === 'number' && typeof vb === 'number' && Number.isFinite(va) && Number.isFinite(vb)) {
@@ -512,49 +560,91 @@ export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise
     }
   }
 
-  // Evaluate Phase 0 Stop Rule 1: does W1 or W4 already meet every absolute warm target?
+  // Evaluate Phase 0 Stop Rule 1: require complete warm evidence for EVERY
+  // required case (chat, tool-1, tool-10) and cadence; never drop a missing or
+  // all-cold/timed-out check.
   const stopRule1: WorkflowMatrixGateCheck[] = [];
   for (const lane of ['W1', 'W4'] as const) {
     if (!lanes.includes(lane)) continue;
-    const checks: { name: string; measured: string; target: string; pass: boolean }[] = [];
-    for (const cadence of cadences) {
+    const checks: { name: string; measured: string; target: string; status: GateCheckStatus; pass: boolean }[] = [];
+    for (const cadence of BENCH_CADENCES) {
+      // 1. chat warm first text above L (p50 <= 50 ms, p95 <= 100 ms)
       const chatPaired = paired.find((p) => p.cadence === cadence && p.caseName === 'chat' && p.metric === 'rawTtftMs' && p.target === lane && p.baseline === 'L');
       const chatSummary = summaries.find((s) => s.cadence === cadence && s.caseName === 'chat' && s.lane === lane);
       const chatL = summaries.find((s) => s.cadence === cadence && s.caseName === 'chat' && s.lane === 'L');
-      if (chatPaired && chatSummary?.stats.rawTtftMs && chatL?.stats.rawTtftMs) {
-        const p95AboveL = (chatSummary.stats.rawTtftMs.p95 ?? chatSummary.stats.rawTtftMs.p90) - (chatL.stats.rawTtftMs.p95 ?? chatL.stats.rawTtftMs.p90);
+      if (chatPaired && chatSummary?.warmStats.rawTtftMs && chatL?.warmStats.rawTtftMs) {
+        const p95AboveL = (chatSummary.warmStats.rawTtftMs.p95 ?? chatSummary.warmStats.rawTtftMs.p90) - (chatL.warmStats.rawTtftMs.p95 ?? chatL.warmStats.rawTtftMs.p90);
+        const pass = chatPaired.diffP50Ms <= 50 && p95AboveL <= 100;
         checks.push({
           name: `chat/${cadence} warm first text above L`,
-          measured: `p50 +${chatPaired.diffP50Ms} ms (95% CI ${chatPaired.diffCi95Ms.lo}..${chatPaired.diffCi95Ms.hi}), p95 +${p95AboveL} ms`,
+          measured: `p50 +${chatPaired.diffP50Ms} ms (95% CI ${chatPaired.diffCi95Ms.lo}..${chatPaired.diffCi95Ms.hi}, warm n=${chatPaired.pairedN}), p95 +${p95AboveL} ms`,
           target: 'p50 ≤ 50 ms, p95 ≤ 100 ms',
-          pass: chatPaired.diffP50Ms <= 50 && p95AboveL <= 100,
+          status: pass ? 'pass' : 'fail',
+          pass,
+        });
+      } else {
+        checks.push({
+          name: `chat/${cadence} warm first text above L`,
+          measured: `insufficient warm data (${lane} warm=${chatSummary?.warmHits ?? 0}, L warm=${chatL?.warmHits ?? 0}, pairedWarm=${chatPaired?.pairedN ?? 0})`,
+          target: 'p50 ≤ 50 ms, p95 ≤ 100 ms',
+          status: 'insufficient_data',
+          pass: false,
         });
       }
+
+      // 2. tool-1 warm saved overhead (p50 <= 200 ms, p95 <= 400 ms)
       const tool1 = summaries.find((s) => s.cadence === cadence && s.caseName === 'tool-1' && s.lane === lane);
-      if (tool1?.stats.turnOverheadMs) {
-        const p50 = tool1.stats.turnOverheadMs.p50;
-        const p95 = tool1.stats.turnOverheadMs.p95 ?? tool1.stats.turnOverheadMs.p90;
+      if (tool1?.warmStats.turnOverheadMs) {
+        const p50 = tool1.warmStats.turnOverheadMs.p50;
+        const p95 = tool1.warmStats.turnOverheadMs.p95 ?? tool1.warmStats.turnOverheadMs.p90;
+        const pass = p50 <= 200 && p95 <= 400;
         checks.push({
           name: `tool-1/${cadence} warm saved overhead`,
-          measured: `p50 ${p50} ms, p95 ${p95} ms`,
+          measured: `p50 ${p50} ms, p95 ${p95} ms (warm n=${tool1.warmHits})`,
           target: 'p50 ≤ 200 ms, p95 ≤ 400 ms',
-          pass: p50 <= 200 && p95 <= 400,
+          status: pass ? 'pass' : 'fail',
+          pass,
+        });
+      } else {
+        checks.push({
+          name: `tool-1/${cadence} warm saved overhead`,
+          measured: `insufficient warm data (${lane} warm=${tool1?.warmHits ?? 0}, ok=${tool1?.ok ?? 0}, failures=${tool1?.failures ?? 0})`,
+          target: 'p50 ≤ 200 ms, p95 ≤ 400 ms',
+          status: 'insufficient_data',
+          pass: false,
         });
       }
+
+      // 3. tool-10 warm tool-end to next-tool minus model (p50 <= 25 ms)
       const tool10 = summaries.find((s) => s.cadence === cadence && s.caseName === 'tool-10' && s.lane === lane);
-      if (tool10?.stats.toolEndToNextToolMinusModelP50Ms) {
-        const p50 = tool10.stats.toolEndToNextToolMinusModelP50Ms.p50;
+      if (tool10?.warmStats.toolEndToNextToolMinusModelP50Ms) {
+        const p50 = tool10.warmStats.toolEndToNextToolMinusModelP50Ms.p50;
+        const pass = p50 <= 25;
         checks.push({
           name: `tool-10/${cadence} tool-end to next-tool minus model`,
-          measured: `p50 ${p50} ms`,
+          measured: `p50 ${p50} ms (warm n=${tool10.warmHits})`,
           target: 'p50 ≤ 25 ms',
-          pass: p50 <= 25,
+          status: pass ? 'pass' : 'fail',
+          pass,
+        });
+      } else {
+        checks.push({
+          name: `tool-10/${cadence} tool-end to next-tool minus model`,
+          measured: `insufficient warm data (${lane} warm=${tool10?.warmHits ?? 0}, ok=${tool10?.ok ?? 0}, failures=${tool10?.failures ?? 0})`,
+          target: 'p50 ≤ 25 ms',
+          status: 'insufficient_data',
+          pass: false,
         });
       }
     }
+
+    const hasFail = checks.some((c) => c.status === 'fail');
+    const hasInsufficient = checks.some((c) => c.status === 'insufficient_data');
+    const status: GateCheckStatus = hasFail ? 'fail' : hasInsufficient ? 'insufficient_data' : 'pass';
     stopRule1.push({
       lane,
-      meetsAllWarmTargets: checks.length > 0 && checks.every((c) => c.pass),
+      status,
+      meetsAllWarmTargets: status === 'pass',
       checks,
     });
   }
@@ -601,19 +691,19 @@ export function formatWorkflowMatrixReport(report: WorkflowMatrixReport): string
       const rows = report.summaries.filter((s) => s.cadence === cadence && s.caseName === caseName);
       if (!rows.length) continue;
       lines.push('', `## ${caseName} (${cadence})`);
-      const header = ['lane', 'ok/n', 'warm', 'steps', 'replays', 'rawTtft p50/p95', 'ttftOvh p50/p95', 'turnOvh p50/p95', 'gapModel p50', 'gapTool p50'];
+      const header = ['lane', 'ok/n', 'warm', 'steps', 'stepRetries/replayed', 'rawTtft p50/p95', 'ttftOvh p50/p95', 'turnOvh p50/p95', 'gapModel p50', 'gapTool p50'];
       const fmt = (s?: Summary) => (s ? `${s.p50}/${s.p95 ?? s.p90}` : '–');
       const table = rows.map((r) => [
         r.lane,
         `${r.ok}/${r.n}${r.failures ? ` (${r.failures} err)` : ''}`,
         `${r.warmHits}/${r.ok} (${r.uniqueCallerNonces}p)`,
         r.lane === 'L' ? '–' : `${r.workflowStepsP50} (max ${r.workflowStepsMax})`,
-        String(r.totalReplays),
-        fmt(r.stats.rawTtftMs),
-        fmt(r.stats.ttftOverheadMs),
-        fmt(r.stats.turnOverheadMs),
-        r.stats.toolEndToNextModelSendP50Ms ? `${r.stats.toolEndToNextModelSendP50Ms.p50}` : '–',
-        r.stats.toolEndToNextToolMinusModelP50Ms ? `${r.stats.toolEndToNextToolMinusModelP50Ms.p50}` : '–',
+        `${r.totalRetriedSteps}/${r.totalReplayedModelCalls}`,
+        fmt(r.warmStats.rawTtftMs ?? r.stats.rawTtftMs),
+        fmt(r.warmStats.ttftOverheadMs ?? r.stats.ttftOverheadMs),
+        fmt(r.warmStats.turnOverheadMs ?? r.stats.turnOverheadMs),
+        (r.warmStats.toolEndToNextModelSendP50Ms ?? r.stats.toolEndToNextModelSendP50Ms) ? `${(r.warmStats.toolEndToNextModelSendP50Ms ?? r.stats.toolEndToNextModelSendP50Ms)!.p50}` : '–',
+        (r.warmStats.toolEndToNextToolMinusModelP50Ms ?? r.stats.toolEndToNextToolMinusModelP50Ms) ? `${(r.warmStats.toolEndToNextToolMinusModelP50Ms ?? r.stats.toolEndToNextToolMinusModelP50Ms)!.p50}` : '–',
       ]);
       lines.push(...renderTable([header, ...table]));
     }
@@ -638,9 +728,16 @@ export function formatWorkflowMatrixReport(report: WorkflowMatrixReport): string
   if (report.stopRule1.length) {
     lines.push('', '## Phase 0 Stop Rule 1');
     for (const g of report.stopRule1) {
-      lines.push(`${g.lane}: ${g.meetsAllWarmTargets ? 'MEETS ALL WARM TARGETS (stop before porting)' : 'DOES NOT MEET ALL WARM TARGETS (proceed to Node/TSE actors)'}`);
+      const verdict =
+        g.status === 'pass'
+          ? 'MEETS ALL WARM TARGETS (stop before porting)'
+          : g.status === 'insufficient_data'
+            ? 'INSUFFICIENT WARM DATA (cannot recommend stopping)'
+            : 'DOES NOT MEET ALL WARM TARGETS (proceed to Node/TSE actors)';
+      lines.push(`${g.lane}: ${verdict}`);
       for (const c of g.checks) {
-        lines.push(`  [${c.pass ? 'PASS' : 'FAIL'}] ${c.name}: ${c.measured} (target: ${c.target})`);
+        const badge = c.status === 'pass' ? 'PASS' : c.status === 'insufficient_data' ? 'INSUFFICIENT_DATA' : 'FAIL';
+        lines.push(`  [${badge}] ${c.name}: ${c.measured} (target: ${c.target})`);
       }
     }
   }

@@ -1,4 +1,4 @@
-import 'eve/workflow-modules';
+/// <reference types="eve/workflow-modules" />
 import { defineAgent } from 'eve';
 import { getStepMetadata } from 'workflow';
 import { createHostedBenchFixtureModel } from '../../../lib/bench-fixture-agent';

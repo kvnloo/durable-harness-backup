@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { EveTranslator } from './eve.ts';
+import { type EveClient, EveTranslator } from './eve.ts';
 import { localEveClient, type LocalFixtureServer, startLocalFixtureServer } from './eve-local.ts';
 import {
   assertAllowlistedFixtureUrl,
@@ -7,10 +7,12 @@ import {
   BENCH_FIXTURE_HEADER,
   BENCH_FIXTURE_PROTOCOL,
   BENCH_SPAN_ID_HEADER,
+  type BenchLane,
   type BenchModelSpan,
   decodeBenchSpan,
   encodeBenchSpan,
   executeBenchSafeTool,
+  expectedToolCount,
   formatBenchPrompt,
   parseBenchPrompt,
   parseBenchToolSpan,
@@ -176,4 +178,218 @@ describe('local Eve (L) + HTTPS fixture + workflow matrix end-to-end', () => {
     expect(text).toContain('tool-10 (instant)');
     expect(text).toContain('chat (paced)');
   }, 30_000);
+});
+
+/** Synthetic EveClient for deterministic gate & step-retry unit tests. */
+function makeSyntheticMatrixClient(opts: {
+  lane: BenchLane;
+  coldEverySample?: boolean;
+  failCase?: 'tool-10';
+  stepMetaForCall?: (callIndex: number) => { stepId: string; attempt: number };
+}): EveClient {
+  let sessionSeq = 0;
+  let nonceSeq = 0;
+  const listenersBySession = new Map<string, Set<(e: any) => void>>();
+
+  return {
+    signalsReady: true,
+    async start() {
+      const id = `syn_${opts.lane}_${++sessionSeq}`;
+      listenersBySession.set(id, new Set());
+      return id;
+    },
+    async message() {
+      return 'd_1';
+    },
+    async send(id, text) {
+      const directive = parseBenchPrompt(text)!;
+      const listeners = listenersBySession.get(id)!;
+      const emit = (e: any) => {
+        for (const fn of listeners) fn(e);
+      };
+
+      if (opts.failCase && directive.caseName === opts.failCase) {
+        // Never emits output -> triggers timeout in runSingleSample.
+        return {};
+      }
+
+      const tools = expectedToolCount(directive.caseName);
+      const callerNonce = opts.coldEverySample ? `cold_${opts.lane}_${++nonceSeq}` : `warm_${opts.lane}_fixed`;
+
+      queueMicrotask(() => {
+        for (let i = 0; i < tools; i++) {
+          const stepMeta = opts.stepMetaForCall?.(i) ?? { stepId: `step_${opts.lane}_${i}`, attempt: 1 };
+          const span: BenchModelSpan = {
+            v: 1,
+            spanId: `sp_${directive.runId}_${i}`,
+            runId: directive.runId,
+            lane: opts.lane,
+            callIndex: i,
+            caseName: directive.caseName,
+            cadence: directive.cadence,
+            finishReason: 'tool-calls',
+            providerFirstFrameMs: 0.2,
+            providerTotalMs: 0.5,
+            fixtureProcessNonce: 'fix_1',
+            fixtureDeploymentId: 'dpl_test',
+            fixtureRegion: 'iad1',
+            callerStartPerfMs: 100 + i * 10,
+            callerFirstFrameMs: 1,
+            callerTotalMs: 2,
+            callerProcessNonce: callerNonce,
+            callerDeploymentId: 'dpl_test',
+            callerRegion: 'iad1',
+            workflowStepId: stepMeta.stepId,
+            workflowAttempt: stepMeta.attempt,
+          };
+          emit({ type: 'tool_start', name: 'bench_safe_tool' });
+          emit({ type: 'bench_model_span', stepIndex: i, turnId: 't0', span });
+          emit({
+            type: 'bench_tool_span',
+            callId: `c_${i}`,
+            tool: 'bench_safe_tool',
+            span: {
+              ok: true,
+              seq: i,
+              runId: directive.runId,
+              checksum: '00000000',
+              toolMs: 0.1,
+              toolStartPerfMs: 105 + i * 10,
+              toolEndPerfMs: 106 + i * 10,
+              toolProcessNonce: callerNonce,
+            },
+          });
+          emit({ type: 'tool_end', name: 'bench_safe_tool' });
+        }
+
+        const finalIdx = tools;
+        const finalStep = opts.stepMetaForCall?.(finalIdx) ?? { stepId: `step_${opts.lane}_${finalIdx}`, attempt: 1 };
+        const finalSpan: BenchModelSpan = {
+          v: 1,
+          spanId: `sp_${directive.runId}_${finalIdx}`,
+          runId: directive.runId,
+          lane: opts.lane,
+          callIndex: finalIdx,
+          caseName: directive.caseName,
+          cadence: directive.cadence,
+          finishReason: 'stop',
+          providerFirstFrameMs: 0.2,
+          providerTotalMs: 0.5,
+          fixtureProcessNonce: 'fix_1',
+          fixtureDeploymentId: 'dpl_test',
+          fixtureRegion: 'iad1',
+          callerStartPerfMs: 100 + finalIdx * 10,
+          callerFirstFrameMs: 1,
+          callerTotalMs: 2,
+          callerProcessNonce: callerNonce,
+          callerDeploymentId: 'dpl_test',
+          callerRegion: 'iad1',
+          workflowStepId: finalStep.stepId,
+          workflowAttempt: finalStep.attempt,
+        };
+        emit({ type: 'text', text: 'bench-ok' });
+        emit({ type: 'bench_model_span', stepIndex: finalIdx, turnId: 't0', span: finalSpan });
+        emit({ type: 'mark', name: 'idle', t: performance.now(), proc: callerNonce, seq: finalIdx + 1 });
+      });
+
+      return {};
+    },
+    async verifyReconnect() {
+      return true;
+    },
+    live(id, onEvent, onReady) {
+      const set = listenersBySession.get(id)!;
+      set.add(onEvent);
+      onReady?.();
+      return () => set.delete(onEvent);
+    },
+  };
+}
+
+describe('workflow-matrix stopRule1 warm-evidence gating and W4 step-retry accounting', () => {
+  it('reports insufficient_data and never recommends stopping for an all-cold cell', async () => {
+    const report = await runWorkflowMatrix({
+      lanes: ['L', 'W1'],
+      cases: ['chat', 'tool-1', 'tool-10'],
+      cadences: ['instant', 'paced'],
+      n: 2,
+      warmup: 1,
+      pauseMs: 0,
+      clients: {
+        L: makeSyntheticMatrixClient({ lane: 'L' }),
+        W1: makeSyntheticMatrixClient({ lane: 'W1', coldEverySample: true }),
+      },
+    });
+
+    const w1Summary = report.summaries.find((s) => s.lane === 'W1' && s.caseName === 'chat' && s.cadence === 'instant')!;
+    expect(w1Summary.ok).toBe(2);
+    expect(w1Summary.warmHits).toBe(0);
+    expect(Object.keys(w1Summary.warmStats)).toHaveLength(0);
+
+    const w1Gate = report.stopRule1.find((g) => g.lane === 'W1')!;
+    expect(w1Gate.status).toBe('insufficient_data');
+    expect(w1Gate.meetsAllWarmTargets).toBe(false);
+    expect(w1Gate.checks).toHaveLength(6);
+    expect(w1Gate.checks.every((c) => c.status === 'insufficient_data' && !c.pass)).toBe(true);
+  });
+
+  it('reports insufficient_data instead of dropping tool-10 checks when every tool-10 sample times out', async () => {
+    const report = await runWorkflowMatrix({
+      lanes: ['L', 'W1'],
+      cases: ['chat', 'tool-1', 'tool-10'],
+      cadences: ['instant', 'paced'],
+      n: 1,
+      warmup: 1,
+      pauseMs: 0,
+      sampleTimeoutMs: 60,
+      clients: {
+        L: makeSyntheticMatrixClient({ lane: 'L' }),
+        W1: makeSyntheticMatrixClient({ lane: 'W1', failCase: 'tool-10' }),
+      },
+    });
+
+    const tool10Summary = report.summaries.find((s) => s.lane === 'W1' && s.caseName === 'tool-10' && s.cadence === 'instant')!;
+    expect(tool10Summary.timeouts).toBe(1);
+    expect(tool10Summary.warmHits).toBe(0);
+
+    const w1Gate = report.stopRule1.find((g) => g.lane === 'W1')!;
+    expect(w1Gate.meetsAllWarmTargets).toBe(false);
+    expect(w1Gate.status).toBe('insufficient_data');
+    const tool10Checks = w1Gate.checks.filter((c) => c.name.startsWith('tool-10/'));
+    expect(tool10Checks).toHaveLength(2);
+    expect(tool10Checks.every((c) => c.status === 'insufficient_data' && !c.pass)).toBe(true);
+  });
+
+  it('separates distinct step retries from replayed model calls for one 4-call W4 step on attempt 2', async () => {
+    const report = await runWorkflowMatrix({
+      lanes: ['W4'],
+      cases: ['tool-10'],
+      cadences: ['instant'],
+      n: 1,
+      warmup: 0,
+      pauseMs: 0,
+      clients: {
+        W4: makeSyntheticMatrixClient({
+          lane: 'W4',
+          // Calls 0..3 ran in one 4-call W4 step on attempt 2; calls 4..7 and 8..10 ran on attempt 1.
+          stepMetaForCall: (callIndex) => ({
+            stepId: `step_batch_${Math.floor(callIndex / 4)}`,
+            attempt: callIndex < 4 ? 2 : 1,
+          }),
+        }),
+      },
+    });
+
+    const sample = report.samples[0]!;
+    expect(sample.workflowSteps).toBe(3);
+    expect(sample.retriedSteps).toBe(1);
+    expect(sample.replayedModelCalls).toBe(4);
+    expect(sample.stepRetryDetails).toEqual([
+      { stepId: 'step_batch_0', maxAttempt: 2, callsInRetriedStep: 4 },
+    ]);
+
+    const summary = report.summaries[0]!;
+    expect(summary.totalRetriedSteps).toBe(1);
+    expect(summary.totalReplayedModelCalls).toBe(4);
+  });
 });
