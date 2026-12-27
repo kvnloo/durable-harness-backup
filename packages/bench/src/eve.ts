@@ -1,4 +1,5 @@
 import { markTime, PROCESS_ID } from 'harness-world/marks';
+import { decodeBenchSpan, parseBenchToolSpan } from './fixture-contract.ts';
 import type { BenchClient, SendReceipt } from './recorder.ts';
 
 /**
@@ -118,13 +119,18 @@ export class EveTranslator {
         const isError = d.status !== 'completed' || /error/.test(String(r.kind ?? ''));
         const output = typeof r.output === 'string' ? r.output : r.output === undefined ? undefined : JSON.stringify(r.output);
         out.push(mark('tool.end', { key: r.callId, tool: r.toolName }));
+        const toolSpan = parseBenchToolSpan(r.output);
+        if (toolSpan) out.push({ type: 'bench_tool_span', callId: r.callId, tool: r.toolName, span: toolSpan });
         out.push({ type: 'tool_end', name: r.toolName ?? 'tool', ...(isError ? { isError: true } : {}), ...(output !== undefined ? { output: output.length > 4000 ? `${output.slice(0, 4000)}…` : output } : {}) });
         break;
       }
-      case 'step.completed':
+      case 'step.completed': {
+        const modelSpan = decodeBenchSpan(d.providerMetadata?.gateway?.generationId);
+        if (modelSpan) out.push({ type: 'bench_model_span', stepIndex: d.stepIndex, turnId: d.turnId, span: modelSpan });
         done(this.step?.lastOutputT ?? t);
         this.step = undefined;
         break;
+      }
       case 'turn.failed':
       case 'session.failed':
         // `failed`, as the durable lanes report one: the bench fails the sample
@@ -163,6 +169,8 @@ export interface EveClient extends BenchClient {
   /** Send one message, with eve's default `turnPolicy: 'steer'`. Resolves to its delivery id. */
   message(id: string, text: string): Promise<string | undefined>;
   send(id: string, text: string, kind: 'prompt' | 'steer'): Promise<SendReceipt>;
+  /** Reconnect from index 0 and confirm a durable `turn.completed` event is present. */
+  verifyReconnect?(id: string, timeoutMs?: number): Promise<boolean>;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -214,6 +222,44 @@ export function eveClient(o: EveClientOptions = {}): EveClient {
   return {
     signalsReady: true,
     message,
+    async verifyReconnect(id, timeoutMs = 10_000) {
+      const abort = new AbortController();
+      const timer = setTimeout(() => abort.abort(), timeoutMs);
+      try {
+        const q = new URLSearchParams({ streamControlVersion: '1', startIndex: '0' });
+        const r = await doFetch(`${base}/session/${encodeURIComponent(id)}/stream?${q}`, {
+          headers: { accept: 'application/x-ndjson', ...o.headers },
+          cache: 'no-store',
+          signal: abort.signal,
+        });
+        if (!r.ok || !r.body) return false;
+        const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+        let buffer = '';
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += value;
+          for (let nl = buffer.indexOf('\n'); nl >= 0; nl = buffer.indexOf('\n')) {
+            const line = buffer.slice(0, nl).trim();
+            buffer = buffer.slice(nl + 1);
+            if (!line) continue;
+            try {
+              const e = JSON.parse(line) as EveEvent;
+              if (e.type === 'turn.completed') {
+                reader.cancel().catch(() => {});
+                return true;
+              }
+            } catch {}
+          }
+        }
+        return false;
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timer);
+        abort.abort();
+      }
+    },
     /**
      * Without a prompt this is eve's prewarm, what `useEveAgent({ prewarm: true })`
      * does on mount: `POST /eve/v1/session` with no message creates the

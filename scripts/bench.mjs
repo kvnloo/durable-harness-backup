@@ -52,8 +52,115 @@ const { values: args } = parseArgs({
     prewarm: { type: 'string', default: 'auto' },
     // server/off cells run inside this session's sandbox VM (the VM raw baseline) instead of a Function.
     'vm-raw': { type: 'string', default: '' },
+    // Phase 0 fixture-only benchmark matrices (e.g. `--fixture-only --matrix workflow --n 20`).
+    'fixture-only': { type: 'boolean', default: false },
+    matrix: { type: 'string', default: '' },
+    lanes: { type: 'string', default: 'L,W1,W4' },
+    cases: { type: 'string', default: 'chat,tool-1,tool-10' },
+    cadence: { type: 'string', default: 'instant,paced' },
+    seed: { type: 'string', default: '20261227' },
+    'w1-prefix': { type: 'string', default: '/eve/bench-w1/v1' },
+    'w4-prefix': { type: 'string', default: '/eve/bench-w4/v1' },
+    'w1-origin': { type: 'string', default: '' },
+    'w4-origin': { type: 'string', default: '' },
+    'fixture-token-file': { type: 'string', default: '' },
+    'no-reconnect-verify': { type: 'boolean', default: false },
   },
 });
+
+if (args.matrix === 'workflow' || args['fixture-only']) {
+  if (!args['fixture-only']) {
+    throw new Error('--matrix workflow requires --fixture-only (fail closed: paid live models are disabled).');
+  }
+  if (args.matrix !== 'workflow') {
+    throw new Error(`Unsupported --matrix ${JSON.stringify(args.matrix)} (supported: workflow).`);
+  }
+  const explicitOrigin = process.argv.includes('--origin') ? args.origin : (process.env.BENCH_ORIGIN ?? args.origin);
+  const origin = explicitOrigin.replace(/\/+$/, '');
+  const bypassFile = args['bypass-file'] || process.env.BENCH_BYPASS_FILE || '';
+  const bypass = bypassFile ? readFileSync(bypassFile, 'utf8').trim() : (process.env.VERCEL_AUTOMATION_BYPASS_SECRET || undefined);
+  const headers = bypass ? { 'x-vercel-protection-bypass': bypass } : {};
+  const lanes = args.lanes.split(',').filter(Boolean);
+  const cases = args.cases.split(',').filter(Boolean);
+  const cadences = args.cadence.split(',').filter(Boolean);
+  const n = process.argv.includes('--n') ? Number(args.n) : 20;
+  const warmup = process.argv.includes('--warmup') ? Number(args.warmup) : 2;
+  const seed = Number(args.seed);
+  const w1Origin = (args['w1-origin'] || origin).replace(/\/+$/, '');
+  const w4Origin = (args['w4-origin'] || origin).replace(/\/+$/, '');
+
+  let info = { deploymentId: null, sha: null, region: null };
+  let rtt;
+  if (lanes.some((l) => l === 'W1' || l === 'W4')) {
+    try {
+      info = await bench.appInfo({ origin, headers });
+      rtt = await bench.measureRtt({ origin, headers }, 10);
+      console.log(`deployment ${info.deploymentId ?? '(local)'} · sha ${info.sha ?? '?'} · region ${info.region ?? '?'} · RTT p50 ${rtt.p50} ms`);
+    } catch (err) {
+      if (!args['w1-origin'] && !args['w4-origin']) throw err;
+    }
+  }
+
+  let localFixture;
+  const clients = {};
+  try {
+    if (lanes.includes('L')) {
+      localFixture = await bench.startLocalFixtureServer();
+      clients.L = bench.localEveClient({
+        fixture: {
+          fixtureUrl: localFixture.url,
+          allowedOrigins: [localFixture.origin],
+          fixtureToken: localFixture.token,
+          allowLocalHttp: true,
+        },
+      });
+    }
+    if (lanes.includes('W1')) {
+      clients.W1 = bench.eveClient({ origin: w1Origin, prefix: args['w1-prefix'], headers });
+    }
+    if (lanes.includes('W4')) {
+      clients.W4 = bench.eveClient({ origin: w4Origin, prefix: args['w4-prefix'], headers });
+    }
+
+    const report = await bench.runWorkflowMatrix({
+      lanes,
+      cases,
+      cadences,
+      n,
+      warmup,
+      seed,
+      verifyReconnect: !args['no-reconnect-verify'],
+      clients,
+      meta: {
+        runner: 'scripts/bench.mjs --fixture-only --matrix workflow',
+        origin: lanes.some((l) => l !== 'L') ? new URL(origin).origin : undefined,
+        fixtureOrigin: lanes.some((l) => l !== 'L') ? new URL(origin).origin : 'local-loopback',
+        deploymentId: info.deploymentId,
+        sha: info.sha,
+        region: info.region,
+        ...(rtt ? { rttMs: rtt } : {}),
+        ...(args.note ? { note: args.note } : {}),
+      },
+      onProgress: ({ warmup: isWarmup, round, sample }) => {
+        const tag = isWarmup ? `warmup ${round + warmup + 1}` : `round ${round + 1}/${n}`;
+        const summary = sample.error
+          ? `ERROR ${sample.error}`
+          : `ttft ${sample.metrics.rawTtftMs ?? sample.metrics.rawFirstOutputMs ?? '?'}ms · turnOvh ${sample.metrics.turnOverheadMs ?? '?'}ms · steps ${sample.workflowSteps} · warm=${sample.warmHit ? '1' : '0'}`;
+        console.log(`  [matrix] ${sample.caseName}/${sample.cadence} ${sample.lane} (${tag}): ${summary}`);
+      },
+    });
+
+    mkdirSync(args.out, { recursive: true });
+    const file = join(args.out, `workflow-matrix-${info.deploymentId ?? 'local'}-${report.meta.startedAt.replace(/[:.]/g, '-')}.json`);
+    writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
+    console.log(`\n${bench.formatWorkflowMatrixReport(report)}\n\nwrote ${file}`);
+    const totalFailures = report.summaries.reduce((a, s) => a + s.failures, 0);
+    if (totalFailures > 0) process.exitCode = 1;
+  } finally {
+    await localFixture?.close();
+  }
+  process.exit(process.exitCode ?? 0);
+}
 
 const origin = args.origin.replace(/\/+$/, '');
 const bypass = args['bypass-file'] ? readFileSync(args['bypass-file'], 'utf8').trim() : undefined;

@@ -1,0 +1,654 @@
+import { randomUUID } from 'node:crypto';
+import { isMark, markTime } from 'harness-world';
+import type { EveClient } from './eve.ts';
+import {
+  BENCH_CADENCES,
+  BENCH_CASES,
+  type BenchCadence,
+  type BenchCase,
+  type BenchLane,
+  type BenchModelSpan,
+  type BenchToolSpan,
+  expectedToolCount,
+  formatBenchPrompt,
+} from './fixture-contract.ts';
+import { Recorder } from './recorder.ts';
+import {
+  bootstrapMedianCI95,
+  bootstrapPairedMedianRatioCI95,
+  quantile,
+  type Summary,
+  summarizeWithP95,
+} from './stats.ts';
+
+export type WorkflowMatrixLane = Extract<BenchLane, 'L' | 'W1' | 'W4'>;
+
+export interface WorkflowMatrixSample {
+  readonly round: number;
+  readonly blockOrder: readonly WorkflowMatrixLane[];
+  readonly lane: WorkflowMatrixLane;
+  readonly caseName: BenchCase;
+  readonly cadence: BenchCadence;
+  readonly runId: string;
+  readonly sessionId?: string;
+  readonly at: string;
+  readonly metrics: {
+    readonly rawTtftMs?: number;
+    readonly rawFirstOutputMs?: number;
+    readonly rawTurnMs?: number;
+    readonly providerFirstFrameMs?: number;
+    readonly providerTotalMs?: number;
+    readonly toolWorkMs?: number;
+    readonly callerModelTtftMs?: number;
+    readonly callerModelTotalMs?: number;
+    /** `rawFirstOutputMs - providerFirstFrameMs` (subtracts only actual provider work). */
+    readonly ttftOverheadMs?: number;
+    /** `rawTurnMs - providerTotalMs - toolWorkMs` (subtracts only actual provider + tool work). */
+    readonly turnOverheadMs?: number;
+    /** Same-process monotonic `nextModelStartPerfMs - toolEndPerfMs` median across hops (undefined when cross-process). */
+    readonly toolEndToNextModelSendP50Ms?: number;
+    /** Same-process monotonic sum across all hops in the turn (undefined if any hop crossed processes). */
+    readonly toolEndToNextModelSendSumMs?: number;
+    /** Client-clock `(toolStart[i+1] - toolEnd[i]) - providerTotalMs[i+1]` median across hops (`tool-10`). */
+    readonly toolEndToNextToolMinusModelP50Ms?: number;
+    readonly toolEndToNextToolMinusModelSumMs?: number;
+    readonly notReadyMs?: number;
+  };
+  readonly modelCalls: number;
+  readonly toolCalls: number;
+  /** Distinct Vercel Workflow step IDs observed in this turn (0 for local `L`). */
+  readonly workflowSteps: number;
+  /** Number of model calls executed with `workflowAttempt > 1` (replay indicator). */
+  readonly replayCount: number;
+  readonly callerProcessNonces: readonly string[];
+  readonly fixtureProcessNonces: readonly string[];
+  readonly warmHit: boolean;
+  readonly reconnectVerified: boolean;
+  readonly retries: number;
+  readonly timedOut: boolean;
+  readonly error?: string;
+}
+
+export interface WorkflowMatrixCellSummary {
+  readonly lane: WorkflowMatrixLane;
+  readonly caseName: BenchCase;
+  readonly cadence: BenchCadence;
+  readonly n: number;
+  readonly ok: number;
+  readonly failures: number;
+  readonly retries: number;
+  readonly timeouts: number;
+  readonly warmHits: number;
+  readonly uniqueCallerNonces: number;
+  readonly uniqueFixtureNonces: number;
+  readonly reconnectVerifiedCount: number;
+  readonly workflowStepsP50: number;
+  readonly workflowStepsMax: number;
+  readonly totalReplays: number;
+  readonly stats: Record<string, Summary>;
+}
+
+export interface PairedBootstrapDiff {
+  readonly caseName: BenchCase;
+  readonly cadence: BenchCadence;
+  readonly metric: string;
+  readonly target: WorkflowMatrixLane;
+  readonly baseline: WorkflowMatrixLane;
+  readonly pairedN: number;
+  readonly diffP50Ms: number;
+  readonly diffCi95Ms: { readonly lo: number; readonly hi: number };
+  readonly ratio?: { readonly ratio: number; readonly lo: number; readonly hi: number };
+}
+
+export interface WorkflowMatrixGateCheck {
+  readonly lane: 'W1' | 'W4';
+  readonly meetsAllWarmTargets: boolean;
+  readonly checks: readonly {
+    readonly name: string;
+    readonly measured: string;
+    readonly target: string;
+    readonly pass: boolean;
+  }[];
+}
+
+export interface WorkflowMatrixReport {
+  readonly schema: 'durable-harness-workflow-matrix-v1';
+  readonly fixtureOnly: true;
+  readonly matrix: 'workflow';
+  readonly meta: {
+    readonly startedAt: string;
+    readonly finishedAt: string;
+    readonly runner: string;
+    readonly seed: number;
+    readonly n: number;
+    readonly warmup: number;
+    readonly lanes: readonly WorkflowMatrixLane[];
+    readonly cases: readonly BenchCase[];
+    readonly cadences: readonly BenchCadence[];
+    readonly origin?: string;
+    readonly fixtureOrigin?: string;
+    readonly deploymentId?: string | null;
+    readonly sha?: string | null;
+    readonly region?: string | null;
+    readonly eveVersion?: string | null;
+    readonly rttMs?: { readonly p50: number; readonly p90: number; readonly p95?: number };
+    readonly note?: string;
+  };
+  readonly summaries: readonly WorkflowMatrixCellSummary[];
+  readonly paired: readonly PairedBootstrapDiff[];
+  readonly stopRule1: readonly WorkflowMatrixGateCheck[];
+  readonly samples: readonly WorkflowMatrixSample[];
+}
+
+export interface WorkflowMatrixOptions {
+  readonly lanes?: readonly WorkflowMatrixLane[];
+  readonly cases?: readonly BenchCase[];
+  readonly cadences?: readonly BenchCadence[];
+  readonly n?: number;
+  readonly warmup?: number;
+  readonly seed?: number;
+  readonly pauseMs?: number;
+  readonly sampleTimeoutMs?: number;
+  readonly verifyReconnect?: boolean;
+  readonly clients: Partial<Record<WorkflowMatrixLane, EveClient>>;
+  readonly meta?: Partial<WorkflowMatrixReport['meta']>;
+  readonly onProgress?: (info: {
+    readonly warmup: boolean;
+    readonly round: number;
+    readonly totalRounds: number;
+    readonly sample: WorkflowMatrixSample;
+  }) => void;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const round3 = (n: number) => Math.round(n * 1000) / 1000;
+
+function seededRng(seed: number) {
+  let x = seed >>> 0 || 1;
+  return () => {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    return (x >>> 0) / 4294967296;
+  };
+}
+
+function shuffled<T>(items: readonly T[], rand: () => number): T[] {
+  const out = [...items];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [out[i], out[j]] = [out[j]!, out[i]!];
+  }
+  return out;
+}
+
+const isText = (e: any) => e?.type === 'text';
+const isToolStart = (e: any) => e?.type === 'tool_start';
+const isToolEnd = (e: any) => e?.type === 'tool_end';
+const isIdle = (e: any) => isMark(e) && e.name === 'idle';
+
+async function runSingleSample(args: {
+  client: EveClient;
+  lane: WorkflowMatrixLane;
+  caseName: BenchCase;
+  cadence: BenchCadence;
+  round: number;
+  blockOrder: readonly WorkflowMatrixLane[];
+  timeoutMs: number;
+  verifyReconnect: boolean;
+  seenCallerNonces: Set<string>;
+}): Promise<WorkflowMatrixSample> {
+  const runId = `${args.lane.toLowerCase()}_${args.caseName}_${args.cadence}_r${args.round}_${randomUUID().slice(0, 8)}`;
+  const prompt = formatBenchPrompt({ runId, caseName: args.caseName, cadence: args.cadence });
+  const at = new Date().toISOString();
+  let sessionId: string | undefined;
+  let retries = 0;
+  let timedOut = false;
+
+  let rec: Recorder | undefined;
+  try {
+    sessionId = await args.client.start('eve');
+    rec = new Recorder(args.client, sessionId);
+    await rec.ready;
+
+    const from = rec.cursor;
+    const sentAt = markTime();
+    const receipt = await args.client.send(sessionId, prompt, 'prompt');
+    const notReadyMs = receipt?.notReadyMs ?? 0;
+    if (notReadyMs > 0) retries++;
+    const t0 = sentAt + notReadyMs;
+
+    const firstOutput = await rec.waitFor((e) => isText(e) || isToolStart(e), {
+      from,
+      timeoutMs: args.timeoutMs,
+      what: 'first output',
+    });
+    const idle = await rec.waitFor(isIdle, {
+      from: firstOutput.index,
+      timeoutMs: args.timeoutMs,
+      what: 'turn completion (idle)',
+    });
+
+    const firstText = rec.find(isText, from);
+    const modelSpans = rec
+      .all((e) => e?.type === 'bench_model_span', from)
+      .filter((s) => s.index <= idle.index)
+      .map((s) => s.event.span as BenchModelSpan);
+    const toolSpans = rec
+      .all((e) => e?.type === 'bench_tool_span', from)
+      .filter((s) => s.index <= idle.index)
+      .map((s) => s.event.span as BenchToolSpan);
+    const toolStarts = rec.all(isToolStart, from).filter((s) => s.index <= idle.index);
+    const toolEnds = rec.all(isToolEnd, from).filter((s) => s.index <= idle.index);
+
+    const expectedTools = expectedToolCount(args.caseName);
+    if (toolSpans.length !== expectedTools) {
+      throw new Error(`Expected ${expectedTools} tool calls for ${args.caseName}, observed ${toolSpans.length}`);
+    }
+    if (modelSpans.length !== expectedTools + 1) {
+      throw new Error(`Expected ${expectedTools + 1} correlated model spans for ${args.caseName}, observed ${modelSpans.length}`);
+    }
+
+    const rawFirstOutputMs = round3(firstOutput.at - t0);
+    const rawTtftMs = firstText ? round3(firstText.at - t0) : undefined;
+    const rawTurnMs = round3(idle.at - t0);
+
+    const firstSpan = modelSpans[0]!;
+    const providerFirstFrameMs = firstSpan.providerFirstFrameMs;
+    const providerTotalMs = round3(modelSpans.reduce((acc, s) => acc + s.providerTotalMs, 0));
+    const toolWorkMs = round3(toolSpans.reduce((acc, s) => acc + s.toolMs, 0));
+    const callerModelTtftMs = firstSpan.callerFirstFrameMs;
+    const callerModelTotalMs = round3(modelSpans.reduce((acc, s) => acc + s.callerTotalMs, 0));
+
+    // Subtract ONLY actual provider + tool work on the critical path.
+    // For `chat`, first text streams at `providerFirstFrameMs`; for tool cases,
+    // `actions.requested` (`tool_start`) is emitted once the first model call
+    // completes (`providerTotalMs`).
+    const firstOutputProviderWorkMs = args.caseName === 'chat' ? firstSpan.providerFirstFrameMs : firstSpan.providerTotalMs;
+    const ttftOverheadMs = round3((args.caseName === 'chat' && rawTtftMs !== undefined ? rawTtftMs : rawFirstOutputMs) - firstOutputProviderWorkMs);
+    const turnOverheadMs = round3(rawTurnMs - providerTotalMs - toolWorkMs);
+
+    // Same-process monotonic tool-end -> next-model-send gaps (never subtract unsynchronized clocks).
+    const sameProcGaps: number[] = [];
+    let allSameProc = toolSpans.length > 0;
+    for (let i = 0; i < toolSpans.length; i++) {
+      const tool = toolSpans[i]!;
+      const nextModel = modelSpans[i + 1];
+      if (nextModel && tool.toolProcessNonce === nextModel.callerProcessNonce) {
+        const gap = nextModel.callerStartPerfMs - tool.toolEndPerfMs;
+        if (gap >= 0) sameProcGaps.push(round3(gap));
+        else allSameProc = false;
+      } else {
+        allSameProc = false;
+      }
+    }
+
+    // Tool-end -> next-tool-start minus model work (client monotonic clock minus fixture monotonic work).
+    const toolToToolMinusModel: number[] = [];
+    for (let i = 0; i < toolEnds.length - 1 && i + 1 < toolStarts.length && i + 1 < modelSpans.length; i++) {
+      const clientDelta = toolStarts[i + 1]!.at - toolEnds[i]!.at;
+      const modelWork = modelSpans[i + 1]!.providerTotalMs;
+      toolToToolMinusModel.push(round3(clientDelta - modelWork));
+    }
+
+    const callerProcessNonces = [...new Set(modelSpans.map((s) => s.callerProcessNonce))];
+    const fixtureProcessNonces = [...new Set(modelSpans.map((s) => s.fixtureProcessNonce))];
+    const warmHit = callerProcessNonces.length > 0 && callerProcessNonces.every((n) => args.seenCallerNonces.has(n));
+    for (const n of callerProcessNonces) args.seenCallerNonces.add(n);
+
+    const stepIds = new Set(modelSpans.map((s) => s.workflowStepId).filter((id): id is string => typeof id === 'string' && id.length > 0));
+    const replayCount = modelSpans.filter((s) => typeof s.workflowAttempt === 'number' && s.workflowAttempt > 1).length;
+
+    let reconnectVerified = true;
+    if (args.verifyReconnect && args.client.verifyReconnect) {
+      reconnectVerified = await args.client.verifyReconnect(sessionId);
+    }
+
+    const sortedSameProc = [...sameProcGaps].sort((a, b) => a - b);
+    const sortedToolToTool = [...toolToToolMinusModel].sort((a, b) => a - b);
+
+    return {
+      round: args.round,
+      blockOrder: args.blockOrder,
+      lane: args.lane,
+      caseName: args.caseName,
+      cadence: args.cadence,
+      runId,
+      sessionId,
+      at,
+      metrics: {
+        rawTtftMs,
+        rawFirstOutputMs,
+        rawTurnMs,
+        providerFirstFrameMs,
+        providerTotalMs,
+        toolWorkMs,
+        callerModelTtftMs,
+        callerModelTotalMs,
+        ttftOverheadMs,
+        turnOverheadMs,
+        ...(sortedSameProc.length > 0
+          ? {
+              toolEndToNextModelSendP50Ms: round3(quantile(sortedSameProc, 0.5)),
+              ...(allSameProc ? { toolEndToNextModelSendSumMs: round3(sameProcGaps.reduce((a, b) => a + b, 0)) } : {}),
+            }
+          : {}),
+        ...(sortedToolToTool.length > 0
+          ? {
+              toolEndToNextToolMinusModelP50Ms: round3(quantile(sortedToolToTool, 0.5)),
+              toolEndToNextToolMinusModelSumMs: round3(toolToToolMinusModel.reduce((a, b) => a + b, 0)),
+            }
+          : {}),
+        ...(args.lane !== 'L' ? { notReadyMs } : {}),
+      },
+      modelCalls: modelSpans.length,
+      toolCalls: toolSpans.length,
+      workflowSteps: stepIds.size,
+      replayCount,
+      callerProcessNonces,
+      fixtureProcessNonces,
+      warmHit,
+      reconnectVerified,
+      retries,
+      timedOut: false,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/timed out/i.test(msg)) timedOut = true;
+    return {
+      round: args.round,
+      blockOrder: args.blockOrder,
+      lane: args.lane,
+      caseName: args.caseName,
+      cadence: args.cadence,
+      runId,
+      sessionId,
+      at,
+      metrics: {},
+      modelCalls: 0,
+      toolCalls: 0,
+      workflowSteps: 0,
+      replayCount: 0,
+      callerProcessNonces: [],
+      fixtureProcessNonces: [],
+      warmHit: false,
+      reconnectVerified: false,
+      retries,
+      timedOut,
+      error: msg,
+    };
+  } finally {
+    rec?.close();
+  }
+}
+
+export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise<WorkflowMatrixReport> {
+  const lanes: WorkflowMatrixLane[] = [...(options.lanes ?? (['L', 'W1', 'W4'] as const))];
+  const cases: BenchCase[] = [...(options.cases ?? BENCH_CASES)];
+  const cadences: BenchCadence[] = [...(options.cadences ?? BENCH_CADENCES)];
+  const n = options.n ?? 20;
+  const warmup = options.warmup ?? 2;
+  const seed = options.seed ?? 20261227;
+  const pauseMs = options.pauseMs ?? 150;
+  const timeoutMs = options.sampleTimeoutMs ?? 90_000;
+  const verifyReconnect = options.verifyReconnect ?? true;
+
+  for (const lane of lanes) {
+    if (!options.clients[lane]) {
+      throw new Error(`Missing bench client for lane ${lane}`);
+    }
+  }
+
+  const startedAt = new Date().toISOString();
+  const rand = seededRng(seed);
+  const seenCallerNoncesByLane = new Map<WorkflowMatrixLane, Set<string>>(lanes.map((l) => [l, new Set()]));
+  const samples: WorkflowMatrixSample[] = [];
+
+  for (const cadence of cadences) {
+    for (const caseName of cases) {
+      for (let round = -warmup; round < n; round++) {
+        const order = shuffled(lanes, rand);
+        for (const lane of order) {
+          const sample = await runSingleSample({
+            client: options.clients[lane]!,
+            lane,
+            caseName,
+            cadence,
+            round,
+            blockOrder: order,
+            timeoutMs,
+            verifyReconnect,
+            seenCallerNonces: seenCallerNoncesByLane.get(lane)!,
+          });
+          options.onProgress?.({ warmup: round < 0, round, totalRounds: n, sample });
+          if (round >= 0) samples.push(sample);
+          if (pauseMs > 0) await sleep(pauseMs);
+        }
+      }
+    }
+  }
+
+  const summaries: WorkflowMatrixCellSummary[] = [];
+  for (const cadence of cadences) {
+    for (const caseName of cases) {
+      for (const lane of lanes) {
+        const cellSamples = samples.filter((s) => s.cadence === cadence && s.caseName === caseName && s.lane === lane);
+        const okSamples = cellSamples.filter((s) => !s.error);
+        const metricKeys = [...new Set(okSamples.flatMap((s) => Object.keys(s.metrics)))];
+        const stats: Record<string, Summary> = {};
+        for (const key of metricKeys) {
+          const vals = okSamples
+            .map((s) => (s.metrics as Record<string, number | undefined>)[key])
+            .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+          const sum = summarizeWithP95(vals);
+          if (sum) stats[key] = sum;
+        }
+        const stepsSorted = okSamples.map((s) => s.workflowSteps).sort((a, b) => a - b);
+        summaries.push({
+          lane,
+          caseName,
+          cadence,
+          n: cellSamples.length,
+          ok: okSamples.length,
+          failures: cellSamples.length - okSamples.length,
+          retries: cellSamples.reduce((a, s) => a + s.retries, 0),
+          timeouts: cellSamples.filter((s) => s.timedOut).length,
+          warmHits: okSamples.filter((s) => s.warmHit).length,
+          uniqueCallerNonces: new Set(okSamples.flatMap((s) => s.callerProcessNonces)).size,
+          uniqueFixtureNonces: new Set(okSamples.flatMap((s) => s.fixtureProcessNonces)).size,
+          reconnectVerifiedCount: okSamples.filter((s) => s.reconnectVerified).length,
+          workflowStepsP50: stepsSorted.length ? Math.round(quantile(stepsSorted, 0.5)) : 0,
+          workflowStepsMax: stepsSorted.length ? stepsSorted.at(-1)! : 0,
+          totalReplays: okSamples.reduce((a, s) => a + s.replayCount, 0),
+          stats,
+        });
+      }
+    }
+  }
+
+  // Paired 95% bootstrap CIs across matched rounds.
+  const paired: PairedBootstrapDiff[] = [];
+  const pairSpecs: readonly [WorkflowMatrixLane, WorkflowMatrixLane][] = [
+    ['W1', 'L'],
+    ['W4', 'L'],
+    ['W4', 'W1'],
+  ];
+  const pairMetrics = ['rawTtftMs', 'ttftOverheadMs', 'turnOverheadMs', 'toolEndToNextModelSendP50Ms', 'toolEndToNextToolMinusModelP50Ms'] as const;
+
+  for (const cadence of cadences) {
+    for (const caseName of cases) {
+      for (const [target, baseline] of pairSpecs) {
+        if (!lanes.includes(target) || !lanes.includes(baseline)) continue;
+        for (const metric of pairMetrics) {
+          const pairs: [number, number][] = [];
+          const diffs: number[] = [];
+          for (let r = 0; r < n; r++) {
+            const a = samples.find((s) => s.cadence === cadence && s.caseName === caseName && s.round === r && s.lane === target && !s.error);
+            const b = samples.find((s) => s.cadence === cadence && s.caseName === caseName && s.round === r && s.lane === baseline && !s.error);
+            const va = (a?.metrics as Record<string, number | undefined> | undefined)?.[metric];
+            const vb = (b?.metrics as Record<string, number | undefined> | undefined)?.[metric];
+            if (typeof va === 'number' && typeof vb === 'number' && Number.isFinite(va) && Number.isFinite(vb)) {
+              pairs.push([va, vb]);
+              diffs.push(va - vb);
+            }
+          }
+          if (diffs.length === 0) continue;
+          const ci = bootstrapMedianCI95(diffs);
+          if (!ci) continue;
+          const ratio = bootstrapPairedMedianRatioCI95(pairs);
+          paired.push({
+            caseName,
+            cadence,
+            metric,
+            target,
+            baseline,
+            pairedN: diffs.length,
+            diffP50Ms: Math.round(ci.median),
+            diffCi95Ms: { lo: Math.round(ci.lo), hi: Math.round(ci.hi) },
+            ...(ratio ? { ratio } : {}),
+          });
+        }
+      }
+    }
+  }
+
+  // Evaluate Phase 0 Stop Rule 1: does W1 or W4 already meet every absolute warm target?
+  const stopRule1: WorkflowMatrixGateCheck[] = [];
+  for (const lane of ['W1', 'W4'] as const) {
+    if (!lanes.includes(lane)) continue;
+    const checks: { name: string; measured: string; target: string; pass: boolean }[] = [];
+    for (const cadence of cadences) {
+      const chatPaired = paired.find((p) => p.cadence === cadence && p.caseName === 'chat' && p.metric === 'rawTtftMs' && p.target === lane && p.baseline === 'L');
+      const chatSummary = summaries.find((s) => s.cadence === cadence && s.caseName === 'chat' && s.lane === lane);
+      const chatL = summaries.find((s) => s.cadence === cadence && s.caseName === 'chat' && s.lane === 'L');
+      if (chatPaired && chatSummary?.stats.rawTtftMs && chatL?.stats.rawTtftMs) {
+        const p95AboveL = (chatSummary.stats.rawTtftMs.p95 ?? chatSummary.stats.rawTtftMs.p90) - (chatL.stats.rawTtftMs.p95 ?? chatL.stats.rawTtftMs.p90);
+        checks.push({
+          name: `chat/${cadence} warm first text above L`,
+          measured: `p50 +${chatPaired.diffP50Ms} ms (95% CI ${chatPaired.diffCi95Ms.lo}..${chatPaired.diffCi95Ms.hi}), p95 +${p95AboveL} ms`,
+          target: 'p50 ≤ 50 ms, p95 ≤ 100 ms',
+          pass: chatPaired.diffP50Ms <= 50 && p95AboveL <= 100,
+        });
+      }
+      const tool1 = summaries.find((s) => s.cadence === cadence && s.caseName === 'tool-1' && s.lane === lane);
+      if (tool1?.stats.turnOverheadMs) {
+        const p50 = tool1.stats.turnOverheadMs.p50;
+        const p95 = tool1.stats.turnOverheadMs.p95 ?? tool1.stats.turnOverheadMs.p90;
+        checks.push({
+          name: `tool-1/${cadence} warm saved overhead`,
+          measured: `p50 ${p50} ms, p95 ${p95} ms`,
+          target: 'p50 ≤ 200 ms, p95 ≤ 400 ms',
+          pass: p50 <= 200 && p95 <= 400,
+        });
+      }
+      const tool10 = summaries.find((s) => s.cadence === cadence && s.caseName === 'tool-10' && s.lane === lane);
+      if (tool10?.stats.toolEndToNextToolMinusModelP50Ms) {
+        const p50 = tool10.stats.toolEndToNextToolMinusModelP50Ms.p50;
+        checks.push({
+          name: `tool-10/${cadence} tool-end to next-tool minus model`,
+          measured: `p50 ${p50} ms`,
+          target: 'p50 ≤ 25 ms',
+          pass: p50 <= 25,
+        });
+      }
+    }
+    stopRule1.push({
+      lane,
+      meetsAllWarmTargets: checks.length > 0 && checks.every((c) => c.pass),
+      checks,
+    });
+  }
+
+  return {
+    schema: 'durable-harness-workflow-matrix-v1',
+    fixtureOnly: true,
+    matrix: 'workflow',
+    meta: {
+      startedAt,
+      finishedAt: new Date().toISOString(),
+      runner: options.meta?.runner ?? 'scripts/bench.mjs --fixture-only --matrix workflow',
+      seed,
+      n,
+      warmup,
+      lanes,
+      cases,
+      cadences,
+      ...options.meta,
+    },
+    summaries,
+    paired,
+    stopRule1,
+    samples,
+  };
+}
+
+export function formatWorkflowMatrixReport(report: WorkflowMatrixReport): string {
+  const lines: string[] = [];
+  const m = report.meta;
+  lines.push(
+    `durable-harness workflow matrix (fixture-only) · ${m.startedAt}` +
+      (m.deploymentId ? ` · ${m.deploymentId}` : '') +
+      (m.sha ? ` · ${m.sha.slice(0, 7)}` : '') +
+      (m.region ? ` · ${m.region}` : '')
+  );
+  lines.push(
+    `lanes=${m.lanes.join(',')} · cases=${m.cases.join(',')} · cadences=${m.cadences.join(',')} · n=${m.n} (+${m.warmup} warmup) · seed=${m.seed}` +
+      (m.rttMs ? ` · RTT p50 ${m.rttMs.p50} ms` : '')
+  );
+
+  for (const cadence of m.cadences) {
+    for (const caseName of m.cases) {
+      const rows = report.summaries.filter((s) => s.cadence === cadence && s.caseName === caseName);
+      if (!rows.length) continue;
+      lines.push('', `## ${caseName} (${cadence})`);
+      const header = ['lane', 'ok/n', 'warm', 'steps', 'replays', 'rawTtft p50/p95', 'ttftOvh p50/p95', 'turnOvh p50/p95', 'gapModel p50', 'gapTool p50'];
+      const fmt = (s?: Summary) => (s ? `${s.p50}/${s.p95 ?? s.p90}` : '–');
+      const table = rows.map((r) => [
+        r.lane,
+        `${r.ok}/${r.n}${r.failures ? ` (${r.failures} err)` : ''}`,
+        `${r.warmHits}/${r.ok} (${r.uniqueCallerNonces}p)`,
+        r.lane === 'L' ? '–' : `${r.workflowStepsP50} (max ${r.workflowStepsMax})`,
+        String(r.totalReplays),
+        fmt(r.stats.rawTtftMs),
+        fmt(r.stats.ttftOverheadMs),
+        fmt(r.stats.turnOverheadMs),
+        r.stats.toolEndToNextModelSendP50Ms ? `${r.stats.toolEndToNextModelSendP50Ms.p50}` : '–',
+        r.stats.toolEndToNextToolMinusModelP50Ms ? `${r.stats.toolEndToNextToolMinusModelP50Ms.p50}` : '–',
+      ]);
+      lines.push(...renderTable([header, ...table]));
+    }
+  }
+
+  if (report.paired.length) {
+    lines.push('', '## paired 95% bootstrap CI (target - baseline, ms)');
+    const header = ['case', 'cadence', 'metric', 'pair', 'n', 'diff p50', '95% CI', 'ratio (95% CI)'];
+    const table = report.paired.map((p) => [
+      p.caseName,
+      p.cadence,
+      p.metric,
+      `${p.target} - ${p.baseline}`,
+      String(p.pairedN),
+      `${p.diffP50Ms >= 0 ? '+' : ''}${p.diffP50Ms}`,
+      `${p.diffCi95Ms.lo}..${p.diffCi95Ms.hi}`,
+      p.ratio ? `${p.ratio.ratio}x (${p.ratio.lo}..${p.ratio.hi})` : '–',
+    ]);
+    lines.push(...renderTable([header, ...table]));
+  }
+
+  if (report.stopRule1.length) {
+    lines.push('', '## Phase 0 Stop Rule 1');
+    for (const g of report.stopRule1) {
+      lines.push(`${g.lane}: ${g.meetsAllWarmTargets ? 'MEETS ALL WARM TARGETS (stop before porting)' : 'DOES NOT MEET ALL WARM TARGETS (proceed to Node/TSE actors)'}`);
+      for (const c of g.checks) {
+        lines.push(`  [${c.pass ? 'PASS' : 'FAIL'}] ${c.name}: ${c.measured} (target: ${c.target})`);
+      }
+    }
+  }
+
+  return lines.join('\n');
+}
+
+function renderTable(rows: string[][]): string[] {
+  const widths = rows[0]!.map((_, i) => Math.max(...rows.map((r) => (r[i] ?? '').length)));
+  return rows.map((r) => r.map((c, i) => (c ?? '').padEnd(widths[i]!)).join('  ').trimEnd());
+}

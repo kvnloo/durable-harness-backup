@@ -53,6 +53,8 @@ const config: NextConfig = {
         // The benchmark page is the same SPA (apps/browser/src/bench).
         { source: '/bench', destination: '/browser/index.html' },
         { source: '/compare', destination: '/browser/index.html' },
+        // Keep the existing single-agent `/eve/v1/*` route working when `withEve` mounts named agents.
+        { source: '/eve/v1/:path+', destination: '/eve/demo/v1/:path+' },
       ],
       afterFiles: [],
       fallback: [],
@@ -149,7 +151,17 @@ function relayBundleRule(): NonNullable<NextConfig['turbopack']>['rules'] {
   };
 }
 
-// The eve agent (agent/): `/eve/v1/*`. On Vercel, eve builds as its own service in
-// this project (Build Output services) with its own Workflow queue namespace;
-// under `next dev`, Next starts eve's dev server and proxies to it.
-export default withEve((phase) => (phase === PHASE_PRODUCTION_BUILD ? { ...config, turbopack: { rules: relayBundleRule() } } : config));
+// Mount the demo eve agent (`demo` -> `/eve/demo/v1/*`, plus `/eve/v1/*` rewrite)
+// alongside the Phase 0 fixture-only Workflow controls:
+// - `bench-w1` (`/eve/bench-w1/v1/*`): `modelCallsPerStep` omitted (1)
+// - `bench-w4` (`/eve/bench-w4/v1/*`): `modelCallsPerStep: 4`
+export default withEve(
+  (phase) => (phase === PHASE_PRODUCTION_BUILD ? { ...config, turbopack: { rules: relayBundleRule() } } : config),
+  {
+    agents: {
+      demo: '.',
+      'bench-w1': './bench-agents/w1',
+      'bench-w4': './bench-agents/w4',
+    },
+  }
+);

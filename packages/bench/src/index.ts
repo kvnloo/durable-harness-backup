@@ -5,3 +5,7 @@ export * from './scenarios.ts';
 export * from './stats.ts';
 export * from './raw-turn.ts';
 export * from './eve.ts';
+export * from './fixture-contract.ts';
+export * from './fixture-model.ts';
+export * from './eve-local.ts';
+export * from './workflow-matrix.ts';

@@ -402,6 +402,15 @@ importers:
 
   packages/bench:
     dependencies:
+      '@ai-sdk/provider':
+        specifier: 'catalog:'
+        version: 4.0.39
+      ai:
+        specifier: 'catalog:'
+        version: 7.0.177(zod@4.5.4)
+      eve:
+        specifier: 'catalog:'
+        version: 0.83.0(@opentelemetry/api@1.9.1)(ai@7.0.177(zod@4.5.4))(just-bash@3.4.2(supports-color@10.2.2))
       harness-world:
         specifier: workspace:*
         version: link:../harness-world
@@ -5041,6 +5050,7 @@ packages:
   glob@13.0.5:
     resolution: {integrity: sha512-BzXxZg24Ibra1pbQ/zE7Kys4Ua1ks7Bn6pKLkVPZ9FZe4JQS6/Q7ef3LG1H+k7lUf5l4T3PLSyYyYJVYUvfgTw==}
     engines: {node: 20 || >=22}
+    deprecated: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
 
   google-auth-library@10.5.0:
     resolution: {integrity: sha512-7ABviyMOlX5hIVD60YOfHw4/CxOfBhyduaYB+wbFWCWoni4N7SLcV46hrVRktuBbZjFC9ONyqamZITN7q3n32w==}
@@ -12084,6 +12094,15 @@ snapshots:
       undici: 8.10.2
     optionalDependencies:
       '@opentelemetry/api': 1.9.0
+      just-bash: 3.4.2(supports-color@10.2.2)
+
+  eve@0.83.0(@opentelemetry/api@1.9.1)(ai@7.0.177(zod@4.5.4))(just-bash@3.4.2(supports-color@10.2.2)):
+    dependencies:
+      ai: 7.0.177(zod@4.5.4)
+      nitro: 3.0.260903-beta
+      undici: 8.10.2
+    optionalDependencies:
+      '@opentelemetry/api': 1.9.1
       just-bash: 3.4.2(supports-color@10.2.2)
 
   events-universal@1.0.1:
