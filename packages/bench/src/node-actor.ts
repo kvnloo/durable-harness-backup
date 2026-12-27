@@ -53,6 +53,13 @@ export class DurabilityModeMismatchError extends Error {
   }
 }
 
+export class InvalidIdentifierError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidIdentifierError';
+  }
+}
+
 export interface NodeDeliveryRecord {
   readonly id: string;
   readonly fingerprint: string;
@@ -159,27 +166,67 @@ async function loadCreateToolLoopHarness(): Promise<CreateToolLoopHarnessFn> {
 
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
-export function fingerprintPayload(payload: unknown): string {
-  return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 32);
+const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+/**
+ * Strictly validates tenant/session identifiers without lossy character replacement
+ * so distinct identifiers (e.g. `a+b` vs `a_b`) can never collide on cache or Blob paths.
+ */
+export function assertValidIdentifier(raw: string, label: 'tenantId' | 'sessionId'): string {
+  const trimmed = raw.trim();
+  if (!SAFE_ID_RE.test(trimmed)) {
+    throw new InvalidIdentifierError(`Invalid ${label} ${JSON.stringify(raw)}: must match ${SAFE_ID_RE.source}`);
+  }
+  return trimmed;
 }
 
-function sanitizeSegment(raw: string): string {
-  return raw.trim().replace(/[^A-Za-z0-9._-]/g, '_');
+function canonicalizeJson(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalizeJson);
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    const v = (value as Record<string, unknown>)[key];
+    if (v !== undefined) sorted[key] = canonicalizeJson(v);
+  }
+  return sorted;
+}
+
+export function fingerprintPayload(payload: unknown): string {
+  return createHash('sha256').update(JSON.stringify(canonicalizeJson(payload))).digest('hex').slice(0, 32);
+}
+
+export function resolveCanonicalSessionId(sources: {
+  readonly path?: string;
+  readonly query?: string;
+  readonly body?: string;
+}): string {
+  const entries = [
+    sources.path?.trim() || '',
+    sources.query?.trim() || '',
+    sources.body?.trim() || '',
+  ].filter(Boolean);
+  if (entries.length === 0) {
+    throw new InvalidIdentifierError('sessionId is required in path, query, or JSON body.');
+  }
+  const first = entries[0]!;
+  for (const other of entries.slice(1)) {
+    if (other !== first) {
+      throw new InvalidIdentifierError(`Conflicting sessionId values across path/query/body (${JSON.stringify(first)} vs ${JSON.stringify(other)}).`);
+    }
+  }
+  return assertValidIdentifier(first, 'sessionId');
 }
 
 export function deriveTenantAffinityId(tenantId: string, sessionId: string): string {
-  const cleanTenant = sanitizeSegment(tenantId);
-  const cleanSession = sanitizeSegment(sessionId);
-  if (!cleanTenant || !cleanSession) {
-    throw new Error('Both tenantId and sessionId are required to derive tenant-scoped affinity ID.');
-  }
+  const cleanTenant = assertValidIdentifier(tenantId, 'tenantId');
+  const cleanSession = assertValidIdentifier(sessionId, 'sessionId');
   return `${cleanTenant}:${cleanSession}`;
 }
 
 export function buildBlobPathname(prefix: string, tenantId: string, sessionId: string): string {
   const cleanPrefix = prefix.replace(/^\/+|\/+$/g, '');
-  const safeTenant = sanitizeSegment(tenantId || 'default');
-  const safeSession = sanitizeSegment(sessionId);
+  const safeTenant = assertValidIdentifier(tenantId || 'default', 'tenantId');
+  const safeSession = assertValidIdentifier(sessionId, 'sessionId');
   const base = cleanPrefix || 'node-actor';
   return `${base}/tenants/${safeTenant}/sessions/${safeSession}.json`;
 }
@@ -339,22 +386,29 @@ export async function fetchWithBusyRetry(
     if (res.status !== 503 || retries >= maxRetries) {
       return { response: res, retries };
     }
-    await res.text().catch(() => '');
     const remaining = deadline - performance.now();
-    if (remaining <= 20) {
-      return { response: res, retries };
-    }
     const retryAfterHdr = res.headers.get('retry-after');
-    let delayMs = 150 * (retries + 1);
-    if (retryAfterHdr) {
-      const parsedSec = Number(retryAfterHdr);
+    let minDelayMs = 150 * (retries + 1);
+    if (retryAfterHdr !== null && retryAfterHdr.trim() !== '') {
+      const parsedSec = Number(retryAfterHdr.trim());
       if (Number.isFinite(parsedSec) && parsedSec >= 0) {
-        delayMs = Math.max(25, parsedSec * 1000);
+        minDelayMs = parsedSec * 1000;
+      } else {
+        const parsedDate = Date.parse(retryAfterHdr);
+        if (Number.isFinite(parsedDate)) {
+          minDelayMs = Math.max(0, parsedDate - Date.now());
+        }
       }
     }
-    const jittered = Math.min(remaining - 10, Math.max(10, Math.round(delayMs * (0.75 + rand() * 0.5))));
-    if (jittered <= 0) return { response: res, retries };
-    await new Promise<void>((r) => setTimeout(r, jittered));
+    // Never retry if the required wait exceeds the remaining budget: return the intact 503 unread.
+    if (minDelayMs >= remaining) {
+      return { response: res, retries };
+    }
+    // Additive positive jitter only (never below the required Retry-After minimum), clamped inside budget.
+    const maxJitter = Math.min(remaining - minDelayMs, Math.max(10, Math.round(minDelayMs * 0.25)));
+    const waitMs = Math.round(minDelayMs + rand() * maxJitter);
+    await res.text().catch(() => '');
+    if (waitMs > 0) await new Promise<void>((r) => setTimeout(r, waitMs));
     retries++;
   }
 }
@@ -388,7 +442,7 @@ export function createNodeActorHandler(config: NodeActorConfig = {}) {
   const blobPrefix = config.blobPrefix ?? process.env.NODE_ACTOR_BLOB_PREFIX ?? 'node-actor';
   const durableDefault = config.durableDefault ?? process.env.NODE_ACTOR_DURABLE === '1';
   const authToken = config.authToken ?? process.env.NODE_ACTOR_AUTH_TOKEN ?? '';
-  const defaultTenant = sanitizeSegment(config.defaultTenant ?? process.env.NODE_ACTOR_DEFAULT_TENANT ?? 'default') || 'default';
+  const defaultTenant = assertValidIdentifier(config.defaultTenant ?? process.env.NODE_ACTOR_DEFAULT_TENANT ?? 'default', 'tenantId');
 
   const blobStore: BlobStoreLike | null =
     config.blobStore !== undefined
@@ -425,9 +479,9 @@ export function createNodeActorHandler(config: NodeActorConfig = {}) {
 
   function resolveTenantId(req: IncomingMessage): string {
     const fromGateway = req.headers[NODE_ACTOR_TENANT_HEADER];
-    if (typeof fromGateway === 'string' && fromGateway.trim()) return sanitizeSegment(fromGateway);
+    if (typeof fromGateway === 'string' && fromGateway.trim()) return assertValidIdentifier(fromGateway, 'tenantId');
     const fromHeader = req.headers['x-tenant-id'];
-    if (typeof fromHeader === 'string' && fromHeader.trim()) return sanitizeSegment(fromHeader);
+    if (typeof fromHeader === 'string' && fromHeader.trim()) return assertValidIdentifier(fromHeader, 'tenantId');
     return defaultTenant;
   }
 
@@ -922,13 +976,29 @@ export function createNodeActorHandler(config: NodeActorConfig = {}) {
       return;
     }
 
-    const tenantId = resolveTenantId(req);
+    let tenantId: string;
+    try {
+      tenantId = resolveTenantId(req);
+    } catch (err) {
+      sendJson(res, 400, { error: 'invalid_identifier', message: err instanceof Error ? err.message : String(err) });
+      return;
+    }
 
     // Route: GET /sessions/:id/events?after=<cursor>&durable=1
     const eventsMatch = /^\/sessions\/([^/]+)\/events$/.exec(normalizedPath);
     if (req.method === 'GET' && eventsMatch) {
-      const sessionId = decodeURIComponent(eventsMatch[1]!);
-      const sessionKey = deriveTenantAffinityId(tenantId, sessionId);
+      let sessionId: string;
+      let sessionKey: string;
+      try {
+        sessionId = resolveCanonicalSessionId({
+          path: decodeURIComponent(eventsMatch[1]!),
+          query: url.searchParams.get('sessionId') ?? undefined,
+        });
+        sessionKey = deriveTenantAffinityId(tenantId, sessionId);
+      } catch (err) {
+        sendJson(res, 400, { error: 'invalid_identifier', message: err instanceof Error ? err.message : String(err) });
+        return;
+      }
       const after = Math.max(0, Number(url.searchParams.get('after') ?? '0') || 0);
       const durableParam = url.searchParams.get('durable');
       const durable =
@@ -970,13 +1040,24 @@ export function createNodeActorHandler(config: NodeActorConfig = {}) {
     // Route: POST /sessions/:id/steer
     const steerMatch = /^\/sessions\/([^/]+)\/steer$/.exec(normalizedPath);
     if (req.method === 'POST' && steerMatch) {
-      const sessionId = decodeURIComponent(steerMatch[1]!);
-      const sessionKey = deriveTenantAffinityId(tenantId, sessionId);
       let body: Record<string, unknown>;
       try {
         body = await readJsonBody(req);
       } catch (err) {
         sendJson(res, 400, { error: err instanceof Error ? err.message : 'Invalid JSON' });
+        return;
+      }
+      let sessionId: string;
+      let sessionKey: string;
+      try {
+        sessionId = resolveCanonicalSessionId({
+          path: decodeURIComponent(steerMatch[1]!),
+          query: url.searchParams.get('sessionId') ?? undefined,
+          body: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        });
+        sessionKey = deriveTenantAffinityId(tenantId, sessionId);
+      } catch (err) {
+        sendJson(res, 400, { error: 'invalid_identifier', message: err instanceof Error ? err.message : String(err) });
         return;
       }
       const text = typeof body.text === 'string' ? body.text : '';
@@ -1047,13 +1128,24 @@ export function createNodeActorHandler(config: NodeActorConfig = {}) {
     // Fencing invariant #1: check delivery identity AND commit cancel to Blob BEFORE signaling abort to the matching run.
     const cancelMatch = /^\/sessions\/([^/]+)\/cancel$/.exec(normalizedPath);
     if (req.method === 'POST' && cancelMatch) {
-      const sessionId = decodeURIComponent(cancelMatch[1]!);
-      const sessionKey = deriveTenantAffinityId(tenantId, sessionId);
       let body: Record<string, unknown>;
       try {
         body = await readJsonBody(req);
       } catch (err) {
         sendJson(res, 400, { error: err instanceof Error ? err.message : 'Invalid JSON' });
+        return;
+      }
+      let sessionId: string;
+      let sessionKey: string;
+      try {
+        sessionId = resolveCanonicalSessionId({
+          path: decodeURIComponent(cancelMatch[1]!),
+          query: url.searchParams.get('sessionId') ?? undefined,
+          body: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        });
+        sessionKey = deriveTenantAffinityId(tenantId, sessionId);
+      } catch (err) {
+        sendJson(res, 400, { error: 'invalid_identifier', message: err instanceof Error ? err.message : String(err) });
         return;
       }
       const deliveryId = typeof body.deliveryId === 'string' ? body.deliveryId : '';
@@ -1145,18 +1237,22 @@ export function createNodeActorHandler(config: NodeActorConfig = {}) {
         return;
       }
 
-      const sessionId = sessionTurnMatch
-        ? decodeURIComponent(sessionTurnMatch[1]!)
-        : typeof body.sessionId === 'string' && body.sessionId.trim()
-        ? body.sessionId.trim()
-        : '';
-      if (!sessionId) {
-        sendJson(res, 400, { error: 'session_id_required', message: 'sessionId is required in path or request body.' });
+      let sessionId: string;
+      let sessionKey: string;
+      try {
+        sessionId = resolveCanonicalSessionId({
+          path: sessionTurnMatch ? decodeURIComponent(sessionTurnMatch[1]!) : undefined,
+          query: url.searchParams.get('sessionId') ?? undefined,
+          body: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+        });
+        sessionKey = deriveTenantAffinityId(tenantId, sessionId);
+      } catch (err) {
+        sendJson(res, 400, { error: 'invalid_identifier', message: err instanceof Error ? err.message : String(err) });
         return;
       }
-      const sessionKey = deriveTenantAffinityId(tenantId, sessionId);
-      const runId = typeof body.runId === 'string' && body.runId.trim() ? body.runId.trim() : `run_${randomUUID()}`;
       const deliveryId = typeof body.deliveryId === 'string' ? body.deliveryId : '';
+      const explicitRunId = typeof body.runId === 'string' && body.runId.trim() ? body.runId.trim() : '';
+      const runId = explicitRunId || (deliveryId ? `run_${deliveryId}` : `run_${randomUUID()}`);
       const caseName: BenchCase =
         body.caseName === 'tool-1' || body.caseName === 'tool-10' ? body.caseName : 'chat';
       const cadence: BenchCadence = body.cadence === 'paced' ? 'paced' : 'instant';
@@ -1190,7 +1286,16 @@ export function createNodeActorHandler(config: NodeActorConfig = {}) {
         return;
       }
 
-      const fp = fingerprintPayload({ op: 'turn', tenantId, sessionId, runId, caseName, cadence, mode });
+      const fp = fingerprintPayload({
+        op: 'turn',
+        tenantId,
+        sessionId,
+        runId: explicitRunId,
+        caseName,
+        cadence,
+        mode,
+        metadata: metadata ?? null,
+      });
       const blobWriteLatenciesMs: number[] = [];
 
       // Phase A: Admit + persist input BEFORE ACK (serialized per-session mutation).
@@ -1481,7 +1586,7 @@ export function createNodeActorGatewayHandler(options: {
 }) {
   const workerOrigin = options.workerOrigin.replace(/\/+$/, '');
   const authToken = (options.authToken ?? process.env.NODE_ACTOR_AUTH_TOKEN ?? '').trim();
-  const defaultTenant = sanitizeSegment(options.defaultTenant ?? 'bench') || 'bench';
+  const defaultTenant = assertValidIdentifier(options.defaultTenant ?? 'bench', 'tenantId');
 
   return async function handleGateway(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -1516,30 +1621,47 @@ export function createNodeActorGatewayHandler(options: {
     for await (const chunk of req) chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
     const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : Buffer.concat(chunks);
 
-    const tenant = (typeof req.headers['x-tenant-id'] === 'string' && req.headers['x-tenant-id'].trim())
-      ? sanitizeSegment(req.headers['x-tenant-id'])
-      : defaultTenant;
+    let tenant: string;
+    try {
+      const rawTenant = typeof req.headers['x-tenant-id'] === 'string' && req.headers['x-tenant-id'].trim()
+        ? req.headers['x-tenant-id']
+        : defaultTenant;
+      tenant = assertValidIdentifier(rawTenant, 'tenantId');
+    } catch (err) {
+      res.writeHead(400, { 'content-type': 'application/json' }).end(
+        JSON.stringify({ error: 'invalid_identifier', message: err instanceof Error ? err.message : String(err) })
+      );
+      return;
+    }
 
     const pathMatch = /\/sessions\/([^/]+)/.exec(url.pathname);
-    let sessionId = pathMatch ? decodeURIComponent(pathMatch[1]!) : url.searchParams.get('sessionId') || '';
-    if (!sessionId && body && body.byteLength > 0) {
+    let bodySessionId: string | undefined;
+    if (body && body.byteLength > 0) {
       try {
         const parsed = JSON.parse(body.toString('utf8')) as { sessionId?: unknown };
         if (typeof parsed?.sessionId === 'string' && parsed.sessionId.trim()) {
-          sessionId = parsed.sessionId.trim();
+          bodySessionId = parsed.sessionId.trim();
         }
       } catch {
         // let worker reject malformed JSON
       }
     }
-    if (!sessionId) {
+
+    let sessionId: string;
+    let affinityId: string;
+    try {
+      sessionId = resolveCanonicalSessionId({
+        path: pathMatch ? decodeURIComponent(pathMatch[1]!) : undefined,
+        query: url.searchParams.get('sessionId') ?? undefined,
+        body: bodySessionId,
+      });
+      affinityId = deriveTenantAffinityId(tenant, sessionId);
+    } catch (err) {
       res.writeHead(400, { 'content-type': 'application/json' }).end(
-        JSON.stringify({ error: 'session_id_required', message: 'sessionId is required in path, query, or JSON body for strict affinity routing.' })
+        JSON.stringify({ error: 'invalid_identifier', message: err instanceof Error ? err.message : String(err) })
       );
       return;
     }
-
-    const affinityId = deriveTenantAffinityId(tenant, sessionId);
 
     // Strip any client-supplied affinity or internal tenant headers and overwrite with canonical tenant-scoped ID.
     const fwdHeaders = new Headers();

@@ -776,25 +776,25 @@ export async function runNodeSafetyMatrix(options: RunNodeSafetyOptions = {}): P
         await fetch(`${currentProc.origin}/sessions/${baselineSid}/turns`, {
           method: 'POST',
           headers: killAuthHeaders,
-          body: JSON.stringify({ runId: 'r-base-1', deliveryId: 'del-base-1', caseName: 'tool-1', cadence: 'instant', durable: true, mode: 'eve' }),
+          body: JSON.stringify({ runId: 'r-parity-1', deliveryId: 'del-base-1', caseName: 'tool-1', cadence: 'instant', durable: true, mode: 'eve' }),
         })
       );
       const baseTurn2Events = await readNdjsonStream(
         await fetch(`${currentProc.origin}/sessions/${baselineSid}/turns`, {
           method: 'POST',
           headers: killAuthHeaders,
-          body: JSON.stringify({ runId: 'r-base-2', deliveryId: 'del-base-2', caseName: 'chat', cadence: 'instant', durable: true, mode: 'eve' }),
+          body: JSON.stringify({ runId: 'r-parity-2', deliveryId: 'del-base-2', caseName: 'chat', cadence: 'instant', durable: true, mode: 'eve' }),
         })
       );
       const baseTurn2Term = baseTurn2Events.find((e) => e.type === 'turn.completed');
 
-      // SIGKILL-restarted 2-turn Eve execution
+      // SIGKILL-restarted 2-turn Eve execution with the same runIds so every message, toolCallId, and checksum must match verbatim
       const restartSid = `s-eve-restart-${randomUUID().slice(0, 6)}`;
       await readNdjsonStream(
         await fetch(`${currentProc.origin}/sessions/${restartSid}/turns`, {
           method: 'POST',
           headers: killAuthHeaders,
-          body: JSON.stringify({ runId: 'r-res-1', deliveryId: 'del-res-1', caseName: 'tool-1', cadence: 'instant', durable: true, mode: 'eve' }),
+          body: JSON.stringify({ runId: 'r-parity-1', deliveryId: 'del-res-1', caseName: 'tool-1', cadence: 'instant', durable: true, mode: 'eve' }),
         })
       );
       const preKillNonce = currentProc.processNonce;
@@ -806,21 +806,48 @@ export async function runNodeSafetyMatrix(options: RunNodeSafetyOptions = {}): P
         await fetch(`${currentProc.origin}/sessions/${restartSid}/turns`, {
           method: 'POST',
           headers: killAuthHeaders,
-          body: JSON.stringify({ runId: 'r-res-2', deliveryId: 'del-res-2', caseName: 'chat', cadence: 'instant', durable: true, mode: 'eve' }),
+          body: JSON.stringify({ runId: 'r-parity-2', deliveryId: 'del-res-2', caseName: 'chat', cadence: 'instant', durable: true, mode: 'eve' }),
         })
       );
       const restartTurn2Term = restartTurn2Events.find((e) => e.type === 'turn.completed');
+      const baseSnap = parseSessionSnapshot(
+        blobServer.getObject(buildBlobPathname('node-safety-kill', 'default', baselineSid))!.body.toString('utf8')
+      );
       const restartSnap = parseSessionSnapshot(
         blobServer.getObject(buildBlobPathname('node-safety-kill', 'default', restartSid))!.body.toString('utf8')
       );
+      const normalizeHistory = (hist: unknown): string => {
+        const scrub = (v: unknown): unknown => {
+          if (Array.isArray(v)) return v.map(scrub);
+          if (v && typeof v === 'object') {
+            const out: Record<string, unknown> = {};
+            for (const key of Object.keys(v as Record<string, unknown>).sort()) {
+              const val = (v as Record<string, unknown>)[key];
+              if (key === 'toolProcessNonce') out[key] = '<NONCE>';
+              else if (key === 'toolStartPerfMs' || key === 'toolEndPerfMs' || key === 'toolMs') out[key] = 0;
+              else out[key] = scrub(val);
+            }
+            return out;
+          }
+          return v;
+        };
+        return JSON.stringify(scrub(hist));
+      };
+      const baseHistNorm = normalizeHistory(baseSnap?.eveHistory);
+      const restartHistNorm = normalizeHistory(restartSnap?.eveHistory);
+      const historyExactMatch =
+        Array.isArray(baseSnap?.eveHistory) &&
+        baseSnap.eveHistory.length > 2 &&
+        baseHistNorm === restartHistNorm;
       record(
         'eve-next-turn-after-restart-matches-uninterrupted',
         preKillNonce !== postKillNonce &&
           typeof baseTurn2Term?.historyLength === 'number' &&
           (baseTurn2Term.historyLength as number) > 2 &&
           restartTurn2Term?.historyLength === baseTurn2Term.historyLength &&
+          historyExactMatch &&
           Boolean(restartSnap?.ownerGeneration.startsWith(`${postKillNonce}:`)),
-        `baseHist=${baseTurn2Term?.historyLength} restartHist=${restartTurn2Term?.historyLength} newOwnerClaimed=${restartSnap?.ownerGeneration.startsWith(`${postKillNonce}:`)}`
+        `baseHist=${baseTurn2Term?.historyLength} restartHist=${restartTurn2Term?.historyLength} historyExactMatch=${historyExactMatch} newOwnerClaimed=${restartSnap?.ownerGeneration.startsWith(`${postKillNonce}:`)}`
       );
 
       // 17. N (default 20) real-process SIGKILL kill-to-recovery rounds on immediate reconnect
