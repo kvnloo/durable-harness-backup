@@ -42,6 +42,7 @@ export interface LocalFixtureServer {
   readonly origin: string;
   readonly url: string;
   readonly token: string;
+  readonly requestCountsByRunId: ReadonlyMap<string, number>;
   close(): Promise<void>;
 }
 
@@ -52,6 +53,7 @@ export interface LocalFixtureServer {
  */
 export async function startLocalFixtureServer(options: FixtureServerOptions = {}): Promise<LocalFixtureServer> {
   const token = options.expectedToken ?? `local_${randomUUID()}`;
+  const requestCountsByRunId = new Map<string, number>();
   const server: Server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -67,10 +69,13 @@ export async function startLocalFixtureServer(options: FixtureServerOptions = {}
         if (typeof v === 'string') headers.set(k, v);
         else if (Array.isArray(v)) headers.set(k, v.join(', '));
       }
+      const bodyBuf = Buffer.concat(chunks);
+      const runIdHdr = headers.get('x-bench-run-id');
+      if (runIdHdr) requestCountsByRunId.set(runIdHdr, (requestCountsByRunId.get(runIdHdr) ?? 0) + 1);
       const webReq = new Request(url.toString(), {
         method: 'POST',
         headers,
-        body: Buffer.concat(chunks),
+        body: bodyBuf,
       });
       const webRes = await handleFixtureModelRequest(webReq, {
         ...options,
@@ -111,6 +116,7 @@ export async function startLocalFixtureServer(options: FixtureServerOptions = {}
     origin,
     url: `${origin}/api/bench/fixture/model`,
     token,
+    requestCountsByRunId,
     close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
   };
 }

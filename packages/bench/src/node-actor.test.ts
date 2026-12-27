@@ -10,6 +10,7 @@ import {
 } from './blob-store.ts';
 import { startLocalFixtureServer } from './eve-local.ts';
 import {
+  buildBlobPathname,
   checkDelivery,
   deriveTenantAffinityId,
   parseSessionSnapshot,
@@ -107,7 +108,7 @@ describe('blob-store & node-actor primitives', () => {
           events.push(ev);
           if (ev.type === 'turn.started' && cancelStatus === 0) {
             // Mutate Blob behind actor's back so cancel PUT hits 412!
-            const path = 'cancel-cas-test/sessions/s-cas-cancel.json';
+            const path = buildBlobPathname('cancel-cas-test', 'default', 's-cas-cancel');
             const cur = blobServer.getObject(path)!;
             blobServer.setRaw(path, cur.body, '"etag-external-bump"');
             const cr = await fetch(`${actor.origin}/sessions/s-cas-cancel/cancel`, {

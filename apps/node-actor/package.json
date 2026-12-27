@@ -8,6 +8,7 @@
     "start": "node server.mjs"
   },
   "dependencies": {
-    "harness-world-bench": "workspace:*"
+    "harness-world-bench": "workspace:*",
+    "tsx": "^4.19.0"
   }
 }
