@@ -1,5 +1,3 @@
-import { randomUUID } from 'node:crypto';
-
 /**
  * Fixture HTTP + Correlated Endpoint Span Wire Contract (`durable-harness-fixture-v1`).
  *
@@ -64,7 +62,24 @@ export type BenchCadence = 'instant' | 'paced';
 export const BENCH_CASES: readonly BenchCase[] = ['chat', 'tool-1', 'tool-10'] as const;
 export const BENCH_CADENCES: readonly BenchCadence[] = ['instant', 'paced'] as const;
 
-export const BENCH_PROCESS_NONCE = randomUUID();
+const newUuid = (): string => globalThis.crypto.randomUUID();
+
+function toBase64Url(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(encoded: string): string {
+  const padded = encoded.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(encoded.length / 4) * 4, '=');
+  const bin = atob(padded);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+export const BENCH_PROCESS_NONCE = newUuid();
 
 export interface BenchPromptDirective {
   readonly runId: string;
@@ -172,14 +187,13 @@ export function parseBenchPrompt(text: string): BenchPromptDirective | null {
 }
 
 export function encodeBenchSpan(span: BenchModelSpan): string {
-  const json = JSON.stringify(span);
-  return `${BENCH_SPAN_PREFIX}${Buffer.from(json, 'utf8').toString('base64url')}`;
+  return `${BENCH_SPAN_PREFIX}${toBase64Url(JSON.stringify(span))}`;
 }
 
 export function decodeBenchSpan(value: string | undefined): BenchModelSpan | undefined {
   if (typeof value !== 'string' || !value.startsWith(BENCH_SPAN_PREFIX)) return undefined;
   try {
-    const parsed = JSON.parse(Buffer.from(value.slice(BENCH_SPAN_PREFIX.length), 'base64url').toString('utf8')) as Partial<BenchModelSpan>;
+    const parsed = JSON.parse(fromBase64Url(value.slice(BENCH_SPAN_PREFIX.length))) as Partial<BenchModelSpan>;
     if (parsed?.v !== 1 || typeof parsed.spanId !== 'string' || typeof parsed.providerTotalMs !== 'number') return undefined;
     return parsed as BenchModelSpan;
   } catch {
@@ -349,7 +363,7 @@ export async function handleFixtureModelRequest(req: Request, options: FixtureSe
   }
 
   const requestReceivedPerf = performance.now();
-  const spanId = randomUUID();
+  const spanId = newUuid();
   const caseName = body.caseName;
   const cadence = body.cadence;
   const runId = body.runId;

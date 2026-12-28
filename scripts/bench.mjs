@@ -105,8 +105,9 @@ if (args.matrix === 'workflow' || args['fixture-only']) {
   const clients = {};
   try {
     if (lanes.includes('L')) {
-      localFixture = await bench.startLocalFixtureServer();
-      clients.L = bench.localEveClient({
+      const eveLocal = await import('../packages/bench/src/eve-local.ts');
+      localFixture = await eveLocal.startLocalFixtureServer();
+      clients.L = eveLocal.localEveClient({
         fixture: {
           fixtureUrl: localFixture.url,
           allowedOrigins: [localFixture.origin],

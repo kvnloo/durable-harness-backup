@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { isMark, markTime } from 'harness-world';
 import type { EveClient } from './eve.ts';
 import {
@@ -214,7 +213,7 @@ async function runSingleSample(args: {
   verifyReconnect: boolean;
   seenCallerNonces: Set<string>;
 }): Promise<WorkflowMatrixSample> {
-  const runId = `${args.lane.toLowerCase()}_${args.caseName}_${args.cadence}_r${args.round}_${randomUUID().slice(0, 8)}`;
+  const runId = `${args.lane.toLowerCase()}_${args.caseName}_${args.cadence}_r${args.round}_${globalThis.crypto.randomUUID().slice(0, 8)}`;
   const prompt = formatBenchPrompt({ runId, caseName: args.caseName, cadence: args.cadence });
   const at = new Date().toISOString();
   let sessionId: string | undefined;
