@@ -194,16 +194,18 @@ export function eveClient(o: EveClientOptions = {}): EveClient {
   };
 
   /** POST, retrying `409 session_not_ready`; `notReadyMs`: first attempt → the accepted attempt's start (0 without a retry). */
-  async function post(path: string, body: unknown): Promise<{ body: any; notReadyMs: number }> {
+  async function post(path: string, body: unknown): Promise<{ body: any; notReadyMs: number; notReadyRetries: number }> {
     const deadline = Date.now() + (o.notReadyMs ?? 20_000);
     const first = markTime();
+    let notReadyRetries = 0;
     for (let wait = 100; ; wait = Math.min(wait * 2, 1000)) {
       const attempt = markTime();
       const r = await doFetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...o.headers }, body: JSON.stringify(body) });
-      if (r.ok) return { body: await r.json().catch(() => ({})), notReadyMs: Math.round(attempt - first) };
+      if (r.ok) return { body: await r.json().catch(() => ({})), notReadyMs: Math.round(attempt - first), notReadyRetries };
       const text = await r.text().catch(() => '');
       // The session's inbox is still starting: eve asks callers to retry.
       if (r.status === 409 && /session_not_ready/.test(text) && Date.now() < deadline) {
+        notReadyRetries++;
         await sleep(wait);
         continue;
       }
@@ -213,11 +215,12 @@ export function eveClient(o: EveClientOptions = {}): EveClient {
 
   // No `turnPolicy`: eve's default, `steer`.
   const deliver = async (id: string, text: string) => {
-    const { body: res, notReadyMs } = await post(`/session/${encodeURIComponent(id)}`, { message: text });
-    return { deliveryId: typeof res?.deliveryId === 'string' ? (res.deliveryId as string) : undefined, notReadyMs };
+    const { body: res, notReadyMs, notReadyRetries } = await post(`/session/${encodeURIComponent(id)}`, { message: text });
+    return { deliveryId: typeof res?.deliveryId === 'string' ? (res.deliveryId as string) : undefined, notReadyMs, notReadyRetries };
   };
   const message: EveClient['message'] = async (id, text) => (await deliver(id, text)).deliveryId;
-  const receipt = (notReadyMs: number): SendReceipt => (notReadyMs > 0 ? { notReadyMs } : {});
+  const receipt = (notReadyMs: number, notReadyRetries: number): SendReceipt =>
+    notReadyRetries > 0 ? { notReadyMs, notReadyRetries } : notReadyMs > 0 ? { notReadyMs } : {};
 
   return {
     signalsReady: true,
@@ -276,13 +279,13 @@ export function eveClient(o: EveClientOptions = {}): EveClient {
     async send(id, text, kind) {
       const s = session(id);
       // Prompt or steer, the same request (eve's default steer policy); a steer is also tracked to its placement.
-      const { deliveryId, notReadyMs } = await deliver(id, text);
-      if (kind !== 'steer' || !deliveryId) return receipt(notReadyMs);
+      const { deliveryId, notReadyMs, notReadyRetries } = await deliver(id, text);
+      if (kind !== 'steer' || !deliveryId) return receipt(notReadyMs, notReadyRetries);
       s.steers.add(deliveryId);
       // When the steer was accepted, in this process's clock (the durable lanes' `submit` mark).
       const submit = { type: 'mark', name: 'submit', kind: 'steer', id: deliveryId, t: markTime(), pid: PROCESS_ID, runId: id };
       for (const fn of s.listeners) fn(submit);
-      return receipt(notReadyMs);
+      return receipt(notReadyMs, notReadyRetries);
     },
     live(id, onEvent, onReady) {
       const s = session(id);

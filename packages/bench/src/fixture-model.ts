@@ -55,7 +55,11 @@ function extractPromptDirective(prompt: LanguageModelV4Prompt) {
             .filter((p): p is { type: 'text'; text: string } => p.type === 'text')
             .map((p) => p.text)
             .join('\n');
-      if (text) lastUserText = text;
+      if (text) {
+        lastUserText = text;
+        // Reset per turn so reused multi-turn sessions start each new user turn at callIndex 0.
+        toolResultsCount = 0;
+      }
     } else if (msg.role === 'tool') {
       for (const part of msg.content) {
         if (part.type === 'tool-result') toolResultsCount++;
@@ -153,6 +157,7 @@ export function createFixtureLanguageModel(config: FixtureModelConfig): Language
       method: 'POST',
       headers: reqHeaders,
       body: JSON.stringify(body),
+      redirect: 'error',
       signal: options.abortSignal,
     });
 
@@ -233,6 +238,19 @@ export function createFixtureLanguageModel(config: FixtureModelConfig): Language
             if (textStarted) controller.enqueue({ type: 'text-end', id: textId });
             if (!serverSpan) {
               throw new Error('Fixture stream ended without terminal span frame (fail closed).');
+            }
+            if (
+              serverSpan.protocol !== BENCH_FIXTURE_PROTOCOL ||
+              serverSpan.spanId !== identity.spanId ||
+              serverSpan.fixtureProcessNonce !== identity.fixtureNonce ||
+              serverSpan.runId !== directive.runId ||
+              serverSpan.callIndex !== callIndex ||
+              serverSpan.caseName !== directive.caseName ||
+              serverSpan.cadence !== directive.cadence
+            ) {
+              throw new Error(
+                `Fixture span correlation mismatch (fail closed): expected run=${directive.runId} call=${callIndex} case=${directive.caseName} cadence=${directive.cadence} spanId=${identity.spanId} nonce=${identity.fixtureNonce}, got run=${serverSpan.runId} call=${serverSpan.callIndex} case=${serverSpan.caseName} cadence=${serverSpan.cadence} spanId=${serverSpan.spanId} nonce=${serverSpan.fixtureProcessNonce}.`
+              );
             }
             const endPerf = lastContentPerfMs ?? performance.now();
             const firstPerf = firstContentPerfMs ?? endPerf;

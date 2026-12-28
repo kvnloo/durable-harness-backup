@@ -89,6 +89,20 @@ if (args.matrix === 'workflow' || args['fixture-only']) {
   const w1Origin = (args['w1-origin'] || origin).replace(/\/+$/, '');
   const w4Origin = (args['w4-origin'] || origin).replace(/\/+$/, '');
 
+  const EXPECTED_FIXTURE_PREFIX = { W1: '/eve/bench-w1/v1', W4: '/eve/bench-w4/v1' };
+  for (const [lane, prefix] of [
+    ['W1', args['w1-prefix']],
+    ['W4', args['w4-prefix']],
+  ]) {
+    if (!lanes.includes(lane)) continue;
+    const normalizedPrefix = prefix.replace(/\/+$/, '');
+    if (normalizedPrefix !== EXPECTED_FIXTURE_PREFIX[lane]) {
+      throw new Error(
+        `Fixture-only fail-closed: ${lane} prefix ${JSON.stringify(prefix)} is not allowed; expected ${JSON.stringify(EXPECTED_FIXTURE_PREFIX[lane])} (refusing to target non-fixture routes such as /eve/v1).`
+      );
+    }
+  }
+
   let info = { deploymentId: null, sha: null, region: null };
   let rtt;
   if (lanes.some((l) => l === 'W1' || l === 'W4')) {
@@ -101,12 +115,36 @@ if (args.matrix === 'workflow' || args['fixture-only']) {
     }
   }
 
+  /** Fail-closed check: confirm `/info` reports the fixture-only bench agent before any session/prompt POST. */
+  async function assertFixtureAgentInfo(lane, laneOrigin, prefix) {
+    const normalizedPrefix = prefix.replace(/\/+$/, '');
+    const infoUrl = `${laneOrigin}${normalizedPrefix}/info`;
+    const r = await fetch(infoUrl, { headers: { accept: 'application/json', ...headers }, redirect: 'error' });
+    if (!r.ok) {
+      throw new Error(`Fixture-only fail-closed: ${lane} info endpoint ${infoUrl} returned HTTP ${r.status}`);
+    }
+    const data = await r.json().catch(() => null);
+    if (data?.kind !== 'eve-agent-info') {
+      throw new Error(`Fixture-only fail-closed: ${lane} at ${infoUrl} did not return eve-agent-info.`);
+    }
+    const toolEntries = Array.isArray(data?.tools?.entries) ? data.tools.entries : [];
+    const toolNames = toolEntries.map((t) => t?.name).filter((n) => typeof n === 'string');
+    if (toolNames.length !== 1 || toolNames[0] !== 'bench_noop') {
+      throw new Error(
+        `Fixture-only fail-closed: ${lane} at ${infoUrl} exposes tools ${JSON.stringify(toolNames)}, expected fixture-only ["bench_noop"].`
+      );
+    }
+    return { origin: new URL(laneOrigin).origin, prefix: normalizedPrefix, agentName: data?.agent?.name ?? lane };
+  }
+
   let localFixture;
   const clients = {};
+  const laneOrigins = {};
   try {
     if (lanes.includes('L')) {
       const eveLocal = await import('../packages/bench/src/eve-local.ts');
       localFixture = await eveLocal.startLocalFixtureServer();
+      laneOrigins.L = { origin: localFixture.origin, model: 'bench-fixture/fixture-l' };
       clients.L = eveLocal.localEveClient({
         fixture: {
           fixtureUrl: localFixture.url,
@@ -117,9 +155,11 @@ if (args.matrix === 'workflow' || args['fixture-only']) {
       });
     }
     if (lanes.includes('W1')) {
+      laneOrigins.W1 = await assertFixtureAgentInfo('W1', w1Origin, args['w1-prefix']);
       clients.W1 = bench.eveClient({ origin: w1Origin, prefix: args['w1-prefix'], headers });
     }
     if (lanes.includes('W4')) {
+      laneOrigins.W4 = await assertFixtureAgentInfo('W4', w4Origin, args['w4-prefix']);
       clients.W4 = bench.eveClient({ origin: w4Origin, prefix: args['w4-prefix'], headers });
     }
 
@@ -136,6 +176,7 @@ if (args.matrix === 'workflow' || args['fixture-only']) {
         runner: 'scripts/bench.mjs --fixture-only --matrix workflow',
         origin: lanes.some((l) => l !== 'L') ? new URL(origin).origin : undefined,
         fixtureOrigin: lanes.some((l) => l !== 'L') ? new URL(origin).origin : 'local-loopback',
+        laneOrigins,
         deploymentId: info.deploymentId,
         sha: info.sha,
         region: info.region,

@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type EveClient, EveTranslator } from './eve.ts';
+import { type EveClient, EveTranslator, eveClient } from './eve.ts';
 import { localEveClient, type LocalFixtureServer, startLocalFixtureServer } from './eve-local.ts';
 import {
   assertAllowlistedFixtureUrl,
@@ -185,6 +185,11 @@ function makeSyntheticMatrixClient(opts: {
   lane: BenchLane;
   coldEverySample?: boolean;
   failCase?: 'tool-10';
+  reconnectOk?: boolean;
+  differentToolNonce?: boolean;
+  hangStreamReady?: boolean;
+  onLiveClose?: () => void;
+  notReadyRetries?: number;
   stepMetaForCall?: (callIndex: number) => { stepId: string; attempt: number };
 }): EveClient {
   let sessionSeq = 0;
@@ -256,7 +261,7 @@ function makeSyntheticMatrixClient(opts: {
               toolMs: 0.1,
               toolStartPerfMs: 105 + i * 10,
               toolEndPerfMs: 106 + i * 10,
-              toolProcessNonce: callerNonce,
+              toolProcessNonce: opts.differentToolNonce ? `other_tool_proc_${i}` : callerNonce,
             },
           });
           emit({ type: 'tool_end', name: 'bench_safe_tool' });
@@ -292,16 +297,19 @@ function makeSyntheticMatrixClient(opts: {
         emit({ type: 'mark', name: 'idle', t: performance.now(), proc: callerNonce, seq: finalIdx + 1 });
       });
 
-      return {};
+      return opts.notReadyRetries ? { notReadyMs: 150, notReadyRetries: opts.notReadyRetries } : {};
     },
     async verifyReconnect() {
-      return true;
+      return opts.reconnectOk ?? true;
     },
     live(id, onEvent, onReady) {
       const set = listenersBySession.get(id)!;
       set.add(onEvent);
-      onReady?.();
-      return () => set.delete(onEvent);
+      if (!opts.hangStreamReady) onReady?.();
+      return () => {
+        set.delete(onEvent);
+        opts.onLiveClose?.();
+      };
     },
   };
 }
@@ -329,8 +337,10 @@ describe('workflow-matrix stopRule1 warm-evidence gating and W4 step-retry accou
     const w1Gate = report.stopRule1.find((g) => g.lane === 'W1')!;
     expect(w1Gate.status).toBe('insufficient_data');
     expect(w1Gate.meetsAllWarmTargets).toBe(false);
-    expect(w1Gate.checks).toHaveLength(6);
-    expect(w1Gate.checks.every((c) => c.status === 'insufficient_data' && !c.pass)).toBe(true);
+    expect(w1Gate.checks).toHaveLength(11);
+    const warmChecks = w1Gate.checks.filter((c) => c.name !== 'durable reconnect recovery');
+    expect(warmChecks).toHaveLength(10);
+    expect(warmChecks.every((c) => c.status === 'insufficient_data' && !c.pass)).toBe(true);
   });
 
   it('reports insufficient_data instead of dropping tool-10 checks when every tool-10 sample times out', async () => {
@@ -356,7 +366,7 @@ describe('workflow-matrix stopRule1 warm-evidence gating and W4 step-retry accou
     expect(w1Gate.meetsAllWarmTargets).toBe(false);
     expect(w1Gate.status).toBe('insufficient_data');
     const tool10Checks = w1Gate.checks.filter((c) => c.name.startsWith('tool-10/'));
-    expect(tool10Checks).toHaveLength(2);
+    expect(tool10Checks).toHaveLength(6);
     expect(tool10Checks.every((c) => c.status === 'insufficient_data' && !c.pass)).toBe(true);
   });
 
@@ -391,5 +401,246 @@ describe('workflow-matrix stopRule1 warm-evidence gating and W4 step-retry accou
     const summary = report.summaries[0]!;
     expect(summary.totalRetriedSteps).toBe(1);
     expect(summary.totalReplayedModelCalls).toBe(4);
+  });
+
+  it('distinguishes skipped vs failed reconnect verification and rejects both in stopRule1', async () => {
+    const skippedReport = await runWorkflowMatrix({
+      lanes: ['L', 'W1'],
+      cases: ['chat', 'tool-1', 'tool-10'],
+      cadences: ['instant', 'paced'],
+      n: 1,
+      warmup: 1,
+      pauseMs: 0,
+      verifyReconnect: false,
+      clients: {
+        L: makeSyntheticMatrixClient({ lane: 'L' }),
+        W1: makeSyntheticMatrixClient({ lane: 'W1' }),
+      },
+    });
+    const skippedSummary = skippedReport.summaries.find((s) => s.lane === 'W1' && s.caseName === 'chat' && s.cadence === 'instant')!;
+    expect(skippedSummary.reconnectVerifiedCount).toBe(0);
+    expect(skippedSummary.reconnectSkippedCount).toBe(1);
+    expect(skippedSummary.reconnectFailedCount).toBe(0);
+    expect(skippedReport.samples.every((s) => s.reconnectStatus === 'skipped' && !s.reconnectVerified)).toBe(true);
+    const skippedGate = skippedReport.stopRule1.find((g) => g.lane === 'W1')!;
+    const skippedRecovery = skippedGate.checks.find((c) => c.name === 'durable reconnect recovery')!;
+    expect(skippedRecovery.status).toBe('insufficient_data');
+    expect(skippedGate.meetsAllWarmTargets).toBe(false);
+
+    const failedReport = await runWorkflowMatrix({
+      lanes: ['L', 'W1'],
+      cases: ['chat', 'tool-1', 'tool-10'],
+      cadences: ['instant', 'paced'],
+      n: 1,
+      warmup: 1,
+      pauseMs: 0,
+      verifyReconnect: true,
+      clients: {
+        L: makeSyntheticMatrixClient({ lane: 'L' }),
+        W1: makeSyntheticMatrixClient({ lane: 'W1', reconnectOk: false }),
+      },
+    });
+    const failedGate = failedReport.stopRule1.find((g) => g.lane === 'W1')!;
+    const failedRecovery = failedGate.checks.find((c) => c.name === 'durable reconnect recovery')!;
+    expect(failedRecovery.status).toBe('fail');
+    expect(failedGate.status).toBe('fail');
+    expect(failedGate.meetsAllWarmTargets).toBe(false);
+  });
+
+  it('rejects stopRule1 when tool-to-model process nonces differ across all tool-10 gaps', async () => {
+    const report = await runWorkflowMatrix({
+      lanes: ['L', 'W1'],
+      cases: ['chat', 'tool-1', 'tool-10'],
+      cadences: ['instant', 'paced'],
+      n: 1,
+      warmup: 1,
+      pauseMs: 0,
+      clients: {
+        L: makeSyntheticMatrixClient({ lane: 'L' }),
+        W1: makeSyntheticMatrixClient({ lane: 'W1', differentToolNonce: true }),
+      },
+    });
+    const w1Gate = report.stopRule1.find((g) => g.lane === 'W1')!;
+    const nextModelChecks = w1Gate.checks.filter((c) => c.name.includes('tool-end to next-model'));
+    expect(nextModelChecks).toHaveLength(4);
+    expect(nextModelChecks.every((c) => c.status === 'insufficient_data' && !c.pass)).toBe(true);
+    expect(w1Gate.meetsAllWarmTargets).toBe(false);
+  });
+
+  it('bounds stalled stream readiness with sampleTimeoutMs, closes live subscription, and records exact notReadyRetries', async () => {
+    let closedCount = 0;
+    const t0 = performance.now();
+    const stalled = await runWorkflowMatrix({
+      lanes: ['W1'],
+      cases: ['chat'],
+      cadences: ['instant'],
+      n: 1,
+      warmup: 0,
+      pauseMs: 0,
+      sampleTimeoutMs: 60,
+      clients: {
+        W1: makeSyntheticMatrixClient({
+          lane: 'W1',
+          hangStreamReady: true,
+          onLiveClose: () => {
+            closedCount++;
+          },
+        }),
+      },
+    });
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(1000);
+    expect(closedCount).toBe(1);
+    expect(stalled.samples[0]!.timedOut).toBe(true);
+
+    const retried = await runWorkflowMatrix({
+      lanes: ['W1'],
+      cases: ['chat'],
+      cadences: ['instant'],
+      n: 1,
+      warmup: 0,
+      pauseMs: 0,
+      clients: {
+        W1: makeSyntheticMatrixClient({ lane: 'W1', notReadyRetries: 2 }),
+      },
+    });
+    expect(retried.samples[0]!.retries).toBe(2);
+    expect(retried.summaries[0]!.retries).toBe(2);
+
+    // Direct eveClient test: two 409 session_not_ready responses record notReadyRetries === 2.
+    let attempts = 0;
+    const retryClient = eveClient({
+      origin: 'https://eve.example',
+      prefix: '/eve/bench-w1/v1',
+      fetch: async () => {
+        attempts++;
+        if (attempts <= 2) {
+          return new Response(JSON.stringify({ code: 'session_not_ready' }), { status: 409 });
+        }
+        return new Response(JSON.stringify({ deliveryId: 'del_ok' }), { status: 200 });
+      },
+    });
+    const receipt = await retryClient.send('sess_1', 'hi', 'prompt');
+    expect(attempts).toBe(3);
+    expect(receipt.notReadyRetries).toBe(2);
+  });
+
+  it('rejects redirects and mismatched serverSpan identity in fixture-model, and resets toolResultsCount on new user turns', async () => {
+    let seenRedirectOption: RequestRedirect | undefined;
+    const redirectModel = createFixtureLanguageModel({
+      lane: 'W1',
+      fixtureUrl: 'https://fixture.example/api/bench/fixture/model',
+      allowedOrigins: ['https://fixture.example'],
+      fixtureToken: 'tok_secret',
+      fetch: async (_input, init) => {
+        seenRedirectOption = init?.redirect;
+        throw new TypeError('redirect mode is set to error');
+      },
+    });
+    await expect(
+      redirectModel.doStream({
+        prompt: [{ role: 'user', content: [{ type: 'text', text: formatBenchPrompt({ runId: 'r_redir', caseName: 'chat', cadence: 'instant' }) }] }],
+      } as any)
+    ).rejects.toThrow(/redirect/i);
+    expect(seenRedirectOption).toBe('error');
+
+    const spoofedModel = createFixtureLanguageModel({
+      lane: 'W1',
+      fixtureUrl: 'https://fixture.example/api/bench/fixture/model',
+      allowedOrigins: ['https://fixture.example'],
+      fixtureToken: 'tok_secret',
+      fetch: async (_input, init) => {
+        const reqBody = JSON.parse(String(init?.body ?? '{}'));
+        return new Response(
+          [
+            `event: delta\ndata: ${JSON.stringify({ type: 'text-delta', delta: 'ok' })}\n\n`,
+            `event: span\ndata: ${JSON.stringify({
+              protocol: BENCH_FIXTURE_PROTOCOL,
+              spanId: 'sp_wrong',
+              runId: 'wrong_run',
+              callIndex: 0,
+              caseName: 'chat',
+              cadence: 'instant',
+              finishReason: 'stop',
+              providerFirstFrameMs: 0.1,
+              providerTotalMs: 0.2,
+              fixtureProcessNonce: 'fix_1',
+              fixtureDeploymentId: null,
+              fixtureRegion: null,
+            })}\n\n`,
+          ].join(''),
+          {
+            status: 200,
+            headers: {
+              'content-type': 'text/event-stream',
+              [BENCH_FIXTURE_HEADER]: BENCH_FIXTURE_PROTOCOL,
+              [BENCH_SPAN_ID_HEADER]: 'sp_real',
+              'x-bench-fixture-nonce': 'fix_1',
+            },
+          }
+        );
+      },
+    });
+    const spoofedRes = await spoofedModel.doStream({
+      prompt: [{ role: 'user', content: [{ type: 'text', text: formatBenchPrompt({ runId: 'r_real', caseName: 'chat', cadence: 'instant' }) }] }],
+    } as any);
+    const spoofReader = spoofedRes.stream.getReader();
+    let streamErr: unknown;
+    try {
+      while (!(await spoofReader.read()).done) {}
+    } catch (e) {
+      streamErr = e;
+    }
+    expect(String(streamErr)).toMatch(/span correlation mismatch/i);
+
+    let capturedBody: any;
+    const multiTurnModel = createFixtureLanguageModel({
+      lane: 'W1',
+      fixtureUrl: 'https://fixture.example/api/bench/fixture/model',
+      allowedOrigins: ['https://fixture.example'],
+      fixtureToken: 'tok_secret',
+      fetch: async (_input, init) => {
+        capturedBody = JSON.parse(String(init?.body ?? '{}'));
+        return new Response(
+          [
+            `event: delta\ndata: ${JSON.stringify({ type: 'text-delta', delta: 'ok' })}\n\n`,
+            `event: span\ndata: ${JSON.stringify({
+              protocol: BENCH_FIXTURE_PROTOCOL,
+              spanId: 'sp_mt_1',
+              runId: capturedBody.runId,
+              callIndex: capturedBody.callIndex,
+              caseName: capturedBody.caseName,
+              cadence: capturedBody.cadence,
+              finishReason: 'stop',
+              providerFirstFrameMs: 0.1,
+              providerTotalMs: 0.2,
+              fixtureProcessNonce: 'fix_1',
+              fixtureDeploymentId: null,
+              fixtureRegion: null,
+            })}\n\n`,
+          ].join(''),
+          {
+            status: 200,
+            headers: {
+              'content-type': 'text/event-stream',
+              [BENCH_FIXTURE_HEADER]: BENCH_FIXTURE_PROTOCOL,
+              [BENCH_SPAN_ID_HEADER]: 'sp_mt_1',
+              'x-bench-fixture-nonce': 'fix_1',
+            },
+          }
+        );
+      },
+    });
+    const mtRes = await multiTurnModel.doStream({
+      prompt: [
+        { role: 'user', content: [{ type: 'text', text: formatBenchPrompt({ runId: 'r_turn1', caseName: 'tool-1', cadence: 'instant' }) }] },
+        { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'c1', toolName: 'bench_noop', output: { type: 'text', value: '{}' } }] },
+        { role: 'user', content: [{ type: 'text', text: formatBenchPrompt({ runId: 'r_turn2', caseName: 'tool-1', cadence: 'instant' }) }] },
+      ],
+    } as any);
+    const mtReader = mtRes.stream.getReader();
+    while (!(await mtReader.read()).done) {}
+    expect(capturedBody.runId).toBe('r_turn2');
+    expect(capturedBody.callIndex).toBe(0);
   });
 });

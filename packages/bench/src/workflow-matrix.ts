@@ -22,6 +22,8 @@ import {
 
 export type WorkflowMatrixLane = Extract<BenchLane, 'L' | 'W1' | 'W4'>;
 
+export type ReconnectStatus = 'verified' | 'failed' | 'skipped';
+
 export interface WorkflowMatrixSample {
   readonly round: number;
   readonly blockOrder: readonly WorkflowMatrixLane[];
@@ -70,6 +72,8 @@ export interface WorkflowMatrixSample {
   readonly callerProcessNonces: readonly string[];
   readonly fixtureProcessNonces: readonly string[];
   readonly warmHit: boolean;
+  readonly reconnectStatus: ReconnectStatus;
+  /** Strictly `true` only when `reconnectStatus === 'verified'` (never when skipped). */
   readonly reconnectVerified: boolean;
   readonly retries: number;
   readonly timedOut: boolean;
@@ -89,6 +93,8 @@ export interface WorkflowMatrixCellSummary {
   readonly uniqueCallerNonces: number;
   readonly uniqueFixtureNonces: number;
   readonly reconnectVerifiedCount: number;
+  readonly reconnectFailedCount: number;
+  readonly reconnectSkippedCount: number;
   readonly workflowStepsP50: number;
   readonly workflowStepsMax: number;
   readonly totalRetriedSteps: number;
@@ -142,6 +148,7 @@ export interface WorkflowMatrixReport {
     readonly cadences: readonly BenchCadence[];
     readonly origin?: string;
     readonly fixtureOrigin?: string;
+    readonly laneOrigins?: Partial<Record<WorkflowMatrixLane, { readonly origin: string; readonly prefix?: string; readonly agentName?: string; readonly model?: string }>>;
     readonly deploymentId?: string | null;
     readonly sha?: string | null;
     readonly region?: string | null;
@@ -202,6 +209,23 @@ const isToolStart = (e: any) => e?.type === 'tool_start';
 const isToolEnd = (e: any) => e?.type === 'tool_end';
 const isIdle = (e: any) => isMark(e) && e.name === 'idle';
 
+function withDeadline<T>(promise: Promise<T>, remainingMs: number, what: string): Promise<T> {
+  if (remainingMs <= 0) return Promise.reject(new Error(`timed out waiting for ${what}`));
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), remainingMs);
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 async function runSingleSample(args: {
   client: EveClient;
   lane: WorkflowMatrixLane;
@@ -216,31 +240,34 @@ async function runSingleSample(args: {
   const runId = `${args.lane.toLowerCase()}_${args.caseName}_${args.cadence}_r${args.round}_${globalThis.crypto.randomUUID().slice(0, 8)}`;
   const prompt = formatBenchPrompt({ runId, caseName: args.caseName, cadence: args.cadence });
   const at = new Date().toISOString();
+  const sampleDeadline = performance.now() + args.timeoutMs;
+  const remaining = () => Math.max(0, Math.ceil(sampleDeadline - performance.now()));
   let sessionId: string | undefined;
   let retries = 0;
   let timedOut = false;
 
   let rec: Recorder | undefined;
   try {
-    sessionId = await args.client.start('eve');
+    sessionId = await withDeadline(args.client.start('eve'), remaining(), 'session start');
     rec = new Recorder(args.client, sessionId);
-    await rec.ready;
+    await withDeadline(rec.ready, remaining(), 'stream ready');
 
     const from = rec.cursor;
     const sentAt = markTime();
-    const receipt = await args.client.send(sessionId, prompt, 'prompt');
+    const receipt = await withDeadline(args.client.send(sessionId, prompt, 'prompt'), remaining(), 'prompt send');
     const notReadyMs = receipt?.notReadyMs ?? 0;
-    if (notReadyMs > 0) retries++;
+    const notReadyRetries = receipt?.notReadyRetries ?? (notReadyMs > 0 ? 1 : 0);
+    retries += notReadyRetries;
     const t0 = sentAt + notReadyMs;
 
     const firstOutput = await rec.waitFor((e) => isText(e) || isToolStart(e), {
       from,
-      timeoutMs: args.timeoutMs,
+      timeoutMs: Math.max(1, remaining()),
       what: 'first output',
     });
     const idle = await rec.waitFor(isIdle, {
       from: firstOutput.index,
-      timeoutMs: args.timeoutMs,
+      timeoutMs: Math.max(1, remaining()),
       what: 'turn completion (idle)',
     });
 
@@ -262,6 +289,20 @@ async function runSingleSample(args: {
     }
     if (modelSpans.length !== expectedTools + 1) {
       throw new Error(`Expected ${expectedTools + 1} correlated model spans for ${args.caseName}, observed ${modelSpans.length}`);
+    }
+    for (let idx = 0; idx < modelSpans.length; idx++) {
+      const s = modelSpans[idx]!;
+      if (
+        s.runId !== runId ||
+        s.lane !== args.lane ||
+        s.caseName !== args.caseName ||
+        s.cadence !== args.cadence ||
+        s.callIndex !== idx
+      ) {
+        throw new Error(
+          `Model span correlation mismatch at index ${idx}: expected run=${runId} lane=${args.lane} case=${args.caseName} cadence=${args.cadence} call=${idx}, got run=${s.runId} lane=${s.lane} case=${s.caseName} cadence=${s.cadence} call=${s.callIndex}`
+        );
+      }
     }
 
     const rawFirstOutputMs = round3(firstOutput.at - t0);
@@ -334,10 +375,12 @@ async function runSingleSample(args: {
       callsInRetriedStep: info.callsInRetriedStep,
     }));
 
-    let reconnectVerified = true;
+    let reconnectStatus: ReconnectStatus = 'skipped';
     if (args.verifyReconnect && args.client.verifyReconnect) {
-      reconnectVerified = await args.client.verifyReconnect(sessionId);
+      const ok = await withDeadline(args.client.verifyReconnect(sessionId, Math.max(1, remaining())), remaining(), 'reconnect verification');
+      reconnectStatus = ok ? 'verified' : 'failed';
     }
+    const reconnectVerified = reconnectStatus === 'verified';
 
     const sortedSameProc = [...sameProcGaps].sort((a, b) => a - b);
     const sortedToolToTool = [...toolToToolMinusModel].sort((a, b) => a - b);
@@ -385,6 +428,7 @@ async function runSingleSample(args: {
       callerProcessNonces,
       fixtureProcessNonces,
       warmHit,
+      reconnectStatus,
       reconnectVerified,
       retries,
       timedOut: false,
@@ -411,6 +455,7 @@ async function runSingleSample(args: {
       callerProcessNonces: [],
       fixtureProcessNonces: [],
       warmHit: false,
+      reconnectStatus: args.verifyReconnect ? 'failed' : 'skipped',
       reconnectVerified: false,
       retries,
       timedOut,
@@ -501,7 +546,9 @@ export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise
           warmHits: warmOkSamples.length,
           uniqueCallerNonces: new Set(okSamples.flatMap((s) => s.callerProcessNonces)).size,
           uniqueFixtureNonces: new Set(okSamples.flatMap((s) => s.fixtureProcessNonces)).size,
-          reconnectVerifiedCount: okSamples.filter((s) => s.reconnectVerified).length,
+          reconnectVerifiedCount: okSamples.filter((s) => s.reconnectStatus === 'verified').length,
+          reconnectFailedCount: okSamples.filter((s) => s.reconnectStatus === 'failed').length,
+          reconnectSkippedCount: okSamples.filter((s) => s.reconnectStatus === 'skipped').length,
           workflowStepsP50: stepsSorted.length ? Math.round(quantile(stepsSorted, 0.5)) : 0,
           workflowStepsMax: stepsSorted.length ? stepsSorted.at(-1)! : 0,
           totalRetriedSteps: okSamples.reduce((a, s) => a + s.retriedSteps, 0),
@@ -614,8 +661,51 @@ export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise
         });
       }
 
-      // 3. tool-10 warm tool-end to next-tool minus model (p50 <= 25 ms)
+      // 3. tool-10 warm tool-end to next-model send gap (p50 <= 10 ms, p95 <= 25 ms)
       const tool10 = summaries.find((s) => s.cadence === cadence && s.caseName === 'tool-10' && s.lane === lane);
+      if (tool10?.warmStats.toolEndToNextModelSendP50Ms) {
+        const p50 = tool10.warmStats.toolEndToNextModelSendP50Ms.p50;
+        const p95 = tool10.warmStats.toolEndToNextModelSendP50Ms.p95 ?? tool10.warmStats.toolEndToNextModelSendP50Ms.p90;
+        const pass = p50 <= 10 && p95 <= 25;
+        checks.push({
+          name: `tool-10/${cadence} tool-end to next-model send`,
+          measured: `p50 ${p50} ms, p95 ${p95} ms (warm n=${tool10.warmStats.toolEndToNextModelSendP50Ms.n})`,
+          target: 'p50 ≤ 10 ms, p95 ≤ 25 ms',
+          status: pass ? 'pass' : 'fail',
+          pass,
+        });
+      } else {
+        checks.push({
+          name: `tool-10/${cadence} tool-end to next-model send`,
+          measured: `insufficient warm same-process data (${lane} warm=${tool10?.warmHits ?? 0}, ok=${tool10?.ok ?? 0}, failures=${tool10?.failures ?? 0})`,
+          target: 'p50 ≤ 10 ms, p95 ≤ 25 ms',
+          status: 'insufficient_data',
+          pass: false,
+        });
+      }
+
+      // 4. tool-10 warm ten-gap summed tool-end to next-model send (p50 <= 100 ms)
+      if (tool10?.warmStats.toolEndToNextModelSendSumMs) {
+        const p50 = tool10.warmStats.toolEndToNextModelSendSumMs.p50;
+        const pass = p50 <= 100;
+        checks.push({
+          name: `tool-10/${cadence} ten-gap summed tool-end to next-model`,
+          measured: `p50 ${p50} ms (warm n=${tool10.warmStats.toolEndToNextModelSendSumMs.n})`,
+          target: 'p50 ≤ 100 ms',
+          status: pass ? 'pass' : 'fail',
+          pass,
+        });
+      } else {
+        checks.push({
+          name: `tool-10/${cadence} ten-gap summed tool-end to next-model`,
+          measured: `insufficient warm same-process data (${lane} warm=${tool10?.warmHits ?? 0}, ok=${tool10?.ok ?? 0})`,
+          target: 'p50 ≤ 100 ms',
+          status: 'insufficient_data',
+          pass: false,
+        });
+      }
+
+      // 5. tool-10 warm tool-end to next-tool minus model (p50 <= 25 ms)
       if (tool10?.warmStats.toolEndToNextToolMinusModelP50Ms) {
         const p50 = tool10.warmStats.toolEndToNextToolMinusModelP50Ms.p50;
         const pass = p50 <= 25;
@@ -635,6 +725,38 @@ export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise
           pass: false,
         });
       }
+    }
+
+    // 6. Recoverable terminal event verification across all required cells for this lane.
+    const laneCells = summaries.filter((s) => s.lane === lane);
+    const totalOk = laneCells.reduce((a, c) => a + c.ok, 0);
+    const totalVerified = laneCells.reduce((a, c) => a + c.reconnectVerifiedCount, 0);
+    const totalFailed = laneCells.reduce((a, c) => a + c.reconnectFailedCount, 0);
+    const totalSkipped = laneCells.reduce((a, c) => a + c.reconnectSkippedCount, 0);
+    if (totalFailed > 0) {
+      checks.push({
+        name: 'durable reconnect recovery',
+        measured: `failed=${totalFailed}, verified=${totalVerified}/${totalOk}, skipped=${totalSkipped}`,
+        target: '100% verified (0 failed, 0 skipped)',
+        status: 'fail',
+        pass: false,
+      });
+    } else if (totalOk === 0 || totalSkipped > 0 || totalVerified < totalOk) {
+      checks.push({
+        name: 'durable reconnect recovery',
+        measured: `insufficient recovery proof (verified=${totalVerified}/${totalOk}, skipped=${totalSkipped})`,
+        target: '100% verified (0 failed, 0 skipped)',
+        status: 'insufficient_data',
+        pass: false,
+      });
+    } else {
+      checks.push({
+        name: 'durable reconnect recovery',
+        measured: `verified=${totalVerified}/${totalOk}`,
+        target: '100% verified (0 failed, 0 skipped)',
+        status: 'pass',
+        pass: true,
+      });
     }
 
     const hasFail = checks.some((c) => c.status === 'fail');
