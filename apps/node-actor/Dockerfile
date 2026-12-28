@@ -2,7 +2,7 @@
 # Build context must be the monorepo root (`vercel-labs/durable-harness`).
 FROM node:22-slim AS runtime
 
-RUN corepack enable
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* && corepack enable
 
 WORKDIR /app
 

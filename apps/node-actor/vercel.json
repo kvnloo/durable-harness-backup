@@ -40,7 +40,7 @@
     {
       "source": "/healthz",
       "destination": {
-        "service": "worker"
+        "service": "gateway"
       }
     },
     {

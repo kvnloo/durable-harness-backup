@@ -322,6 +322,90 @@ describe('blob-store & node-actor primitives', () => {
     expect(await slowResult.response.json()).toEqual({ error: 'slow_503_body' });
   });
 
+  it('forwards healthz with affinity header, allowlists gateway response headers, and resets toolResultsCount on multi-turn Eve sessions', async () => {
+    let seenHealthzAffinity = '';
+    const mockWorker = createServer((req, res) => {
+      if (req.url === '/healthz') {
+        seenHealthzAffinity = String(req.headers['x-vercel-affinity-id'] ?? '');
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'x-bench-lane': 'N',
+          'x-bench-process-nonce': 'nonce-1',
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.writeHead(200, {
+        'content-type': 'application/x-ndjson',
+        'cache-control': 'no-cache',
+        'x-accel-buffering': 'no',
+        'x-bench-lane': 'N',
+        'x-bench-process-nonce': 'nonce-1',
+        'x-upstream-extra': 'should-be-stripped',
+      });
+      res.write('{"type":"turn.completed","ok":true}\n');
+      res.end();
+    });
+    await new Promise<void>((resolve) => mockWorker.listen(0, '127.0.0.1', () => resolve()));
+    const mockWorkerOrigin = `http://127.0.0.1:${(mockWorker.address() as { port: number }).port}`;
+
+    const gwHandler = createNodeActorGatewayHandler({
+      workerOrigin: mockWorkerOrigin,
+      authToken: 'gw-tok',
+    });
+    const gwServer = createServer((req, res) => {
+      void gwHandler(req, res);
+    });
+    await new Promise<void>((resolve) => gwServer.listen(0, '127.0.0.1', () => resolve()));
+    const gwOrigin = `http://127.0.0.1:${(gwServer.address() as { port: number }).port}`;
+
+    const fixture = await startLocalFixtureServer();
+    const actor = await startNodeActorServer({
+      fixtureUrl: fixture.url,
+      allowedOrigins: [fixture.origin],
+      fixtureToken: fixture.token,
+      allowLocalHttp: true,
+    });
+
+    try {
+      const hz = await fetch(`${gwOrigin}/healthz`);
+      expect(hz.status).toBe(200);
+      expect(seenHealthzAffinity).toBe('healthz');
+
+      const turnRes = await fetch(`${gwOrigin}/api/bench/n/fixed/turn`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer gw-tok' },
+        body: JSON.stringify({ sessionId: 's-hdr', caseName: 'chat', durable: false }),
+      });
+      expect(turnRes.status).toBe(200);
+      expect(turnRes.headers.get('content-type')).toBe('application/x-ndjson');
+      expect(turnRes.headers.get('x-accel-buffering')).toBe('no');
+      expect(turnRes.headers.get('x-upstream-extra')).toBeNull();
+      expect((await turnRes.text()).trim()).toBe('{"type":"turn.completed","ok":true}');
+
+      // Multi-turn Eve session: turn 1 tool-1 followed by turn 2 tool-1 must execute 1 tool on turn 2
+      const t1 = await fetch(`${actor.origin}/sessions/s-multi-tool/turns`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ runId: 'r-mt-1', deliveryId: 'd-mt-1', caseName: 'tool-1', cadence: 'instant', durable: false, mode: 'eve' }),
+      });
+      const t1Lines = (await t1.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(t1Lines.find((e) => e.type === 'turn.completed')?.toolCount).toBe(1);
+
+      const t2 = await fetch(`${actor.origin}/sessions/s-multi-tool/turns`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ runId: 'r-mt-2', deliveryId: 'd-mt-2', caseName: 'tool-1', cadence: 'instant', durable: false, mode: 'eve' }),
+      });
+      const t2Lines = (await t2.text()).trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(t2Lines.find((e) => e.type === 'turn.completed')?.toolCount).toBe(1);
+    } finally {
+      await new Promise<void>((resolve) => gwServer.close(() => resolve()));
+      await new Promise<void>((resolve) => mockWorker.close(() => resolve()));
+      await Promise.allSettled([actor.close(), fixture.close()]);
+    }
+  });
+
   it('passes full node-safety matrix (n=2)', async () => {
     const report = await runNodeSafetyMatrix({ n: 2 });
     expect(report.pass).toBe(true);

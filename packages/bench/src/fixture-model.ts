@@ -49,6 +49,7 @@ function extractPromptDirective(prompt: LanguageModelV4Prompt) {
   let lastUserText = '';
   for (const msg of prompt) {
     if (msg.role === 'user') {
+      toolResultsCount = 0;
       const text = typeof msg.content === 'string'
         ? msg.content
         : msg.content

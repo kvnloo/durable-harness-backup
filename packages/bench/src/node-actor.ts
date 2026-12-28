@@ -1610,7 +1610,9 @@ export function createNodeActorGatewayHandler(options: {
   return async function handleGateway(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     if (req.method === 'GET' && (url.pathname === '/healthz' || url.pathname === '/health')) {
-      const upstream = await fetch(`${workerOrigin}/healthz`);
+      const upstream = await fetch(`${workerOrigin}/healthz`, {
+        headers: { [NODE_ACTOR_AFFINITY_HEADER]: 'healthz' },
+      });
       const text = await upstream.text();
       res.writeHead(upstream.status, {
         'content-type': upstream.headers.get('content-type') ?? 'application/json',
@@ -1711,11 +1713,21 @@ export function createNodeActorGatewayHandler(options: {
       redirect: 'error',
     });
 
+    const ALLOWED_RESPONSE_HEADERS = [
+      'content-type',
+      'cache-control',
+      'x-accel-buffering',
+      NODE_ACTOR_LANE_HEADER,
+      NODE_ACTOR_NONCE_HEADER,
+      'retry-after',
+    ] as const;
     const outHeaders: Record<string, string> = {};
-    upstream.headers.forEach((v, k) => {
-      if (k.toLowerCase() !== 'transfer-encoding') outHeaders[k] = v;
-    });
+    for (const h of ALLOWED_RESPONSE_HEADERS) {
+      const v = upstream.headers.get(h);
+      if (v !== null) outHeaders[h] = v;
+    }
     res.writeHead(upstream.status, outHeaders);
+    res.flushHeaders?.();
     if (!upstream.body) {
       res.end();
       return;
