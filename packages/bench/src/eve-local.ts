@@ -113,10 +113,10 @@ export async function startLocalFixtureServer(options: FixtureServerOptions = {}
   if (!addr || typeof addr === 'string') throw new Error('Failed to bind local fixture server');
   const origin = `http://127.0.0.1:${addr.port}`;
   return {
+    requestCountsByRunId,
     origin,
     url: `${origin}/api/bench/fixture/model`,
     token,
-    requestCountsByRunId,
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.closeAllConnections();
