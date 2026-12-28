@@ -112,6 +112,20 @@ if (args.matrix === 'node-safety' || args.matrix === 'workflow' || args['fixture
   const w1Origin = (args['w1-origin'] || origin).replace(/\/+$/, '');
   const w4Origin = (args['w4-origin'] || origin).replace(/\/+$/, '');
 
+  const EXPECTED_FIXTURE_PREFIX = { W1: '/eve/bench-w1/v1', W4: '/eve/bench-w4/v1' };
+  for (const [lane, prefix] of [
+    ['W1', args['w1-prefix']],
+    ['W4', args['w4-prefix']],
+  ]) {
+    if (!lanes.includes(lane)) continue;
+    const normalizedPrefix = prefix.replace(/\/+$/, '');
+    if (normalizedPrefix !== EXPECTED_FIXTURE_PREFIX[lane]) {
+      throw new Error(
+        `Fixture-only fail-closed: ${lane} prefix ${JSON.stringify(prefix)} is not allowed; expected ${JSON.stringify(EXPECTED_FIXTURE_PREFIX[lane])} (refusing to target non-fixture routes such as /eve/v1).`
+      );
+    }
+  }
+
   let info = { deploymentId: null, sha: null, region: null };
   let rtt;
   if (lanes.some((l) => l === 'W1' || l === 'W4')) {
@@ -124,12 +138,31 @@ if (args.matrix === 'node-safety' || args.matrix === 'workflow' || args['fixture
     }
   }
 
+  /** Fail-closed fetch wrapper: disallow redirects so a 307 can never route a fixture POST to a live/paid agent. */
+  const noRedirectFetch = (input, init) => fetch(input, { ...init, redirect: 'error' });
+
+  /** Fail-closed check: confirm `/info` reports the fixture-only bench agent before any session/prompt POST. */
+  async function assertFixtureAgentInfo(lane, laneOrigin, prefix) {
+    const normalizedPrefix = prefix.replace(/\/+$/, '');
+    const infoUrl = `${laneOrigin}${normalizedPrefix}/info`;
+    const r = await noRedirectFetch(infoUrl, { headers: { accept: 'application/json', ...headers } });
+    if (!r.ok) {
+      throw new Error(`Fixture-only fail-closed: ${lane} info endpoint ${infoUrl} returned HTTP ${r.status}`);
+    }
+    const data = await r.json().catch(() => null);
+    const verified = bench.assertFixtureAgentInfoPayload(lane, infoUrl, data);
+    return { origin: new URL(laneOrigin).origin, prefix: normalizedPrefix, agentName: verified.agentName, model: verified.modelId };
+  }
+
   let localFixture;
   const clients = {};
+  const laneOrigins = {};
   try {
     if (lanes.includes('L')) {
-      localFixture = await bench.startLocalFixtureServer();
-      clients.L = bench.localEveClient({
+      const eveLocal = await import('../packages/bench/src/eve-local.ts');
+      localFixture = await eveLocal.startLocalFixtureServer();
+      laneOrigins.L = { origin: localFixture.origin, model: 'bench-fixture/fixture-l' };
+      clients.L = eveLocal.localEveClient({
         fixture: {
           fixtureUrl: localFixture.url,
           allowedOrigins: [localFixture.origin],
@@ -139,10 +172,12 @@ if (args.matrix === 'node-safety' || args.matrix === 'workflow' || args['fixture
       });
     }
     if (lanes.includes('W1')) {
-      clients.W1 = bench.eveClient({ origin: w1Origin, prefix: args['w1-prefix'], headers });
+      laneOrigins.W1 = await assertFixtureAgentInfo('W1', w1Origin, args['w1-prefix']);
+      clients.W1 = bench.eveClient({ origin: w1Origin, prefix: args['w1-prefix'], headers, fetch: noRedirectFetch });
     }
     if (lanes.includes('W4')) {
-      clients.W4 = bench.eveClient({ origin: w4Origin, prefix: args['w4-prefix'], headers });
+      laneOrigins.W4 = await assertFixtureAgentInfo('W4', w4Origin, args['w4-prefix']);
+      clients.W4 = bench.eveClient({ origin: w4Origin, prefix: args['w4-prefix'], headers, fetch: noRedirectFetch });
     }
 
     const report = await bench.runWorkflowMatrix({
@@ -158,6 +193,7 @@ if (args.matrix === 'node-safety' || args.matrix === 'workflow' || args['fixture
         runner: 'scripts/bench.mjs --fixture-only --matrix workflow',
         origin: lanes.some((l) => l !== 'L') ? new URL(origin).origin : undefined,
         fixtureOrigin: lanes.some((l) => l !== 'L') ? new URL(origin).origin : 'local-loopback',
+        laneOrigins,
         deploymentId: info.deploymentId,
         sha: info.sha,
         region: info.region,

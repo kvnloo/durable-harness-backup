@@ -1,5 +1,3 @@
-import { randomUUID } from 'node:crypto';
-
 /**
  * Fixture HTTP + Correlated Endpoint Span Wire Contract (`durable-harness-fixture-v1`).
  *
@@ -46,6 +44,7 @@ import { randomUUID } from 'node:crypto';
  */
 
 export const BENCH_FIXTURE_PROTOCOL = 'durable-harness-fixture-v1' as const;
+export const BENCH_FIXTURE_PROVIDER = 'bench-fixture' as const;
 export const BENCH_FIXTURE_HEADER = 'x-bench-fixture' as const;
 export const BENCH_FIXTURE_CLIENT_HEADER = 'x-bench-fixture-client' as const;
 export const BENCH_FIXTURE_TOKEN_HEADER = 'x-bench-fixture-token' as const;
@@ -64,7 +63,24 @@ export type BenchCadence = 'instant' | 'paced';
 export const BENCH_CASES: readonly BenchCase[] = ['chat', 'tool-1', 'tool-10'] as const;
 export const BENCH_CADENCES: readonly BenchCadence[] = ['instant', 'paced'] as const;
 
-export const BENCH_PROCESS_NONCE = randomUUID();
+const newUuid = (): string => globalThis.crypto.randomUUID();
+
+function toBase64Url(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(encoded: string): string {
+  const padded = encoded.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(encoded.length / 4) * 4, '=');
+  const bin = atob(padded);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+export const BENCH_PROCESS_NONCE = newUuid();
 
 export interface BenchPromptDirective {
   readonly runId: string;
@@ -172,14 +188,13 @@ export function parseBenchPrompt(text: string): BenchPromptDirective | null {
 }
 
 export function encodeBenchSpan(span: BenchModelSpan): string {
-  const json = JSON.stringify(span);
-  return `${BENCH_SPAN_PREFIX}${Buffer.from(json, 'utf8').toString('base64url')}`;
+  return `${BENCH_SPAN_PREFIX}${toBase64Url(JSON.stringify(span))}`;
 }
 
 export function decodeBenchSpan(value: string | undefined): BenchModelSpan | undefined {
   if (typeof value !== 'string' || !value.startsWith(BENCH_SPAN_PREFIX)) return undefined;
   try {
-    const parsed = JSON.parse(Buffer.from(value.slice(BENCH_SPAN_PREFIX.length), 'base64url').toString('utf8')) as Partial<BenchModelSpan>;
+    const parsed = JSON.parse(fromBase64Url(value.slice(BENCH_SPAN_PREFIX.length))) as Partial<BenchModelSpan>;
     if (parsed?.v !== 1 || typeof parsed.spanId !== 'string' || typeof parsed.providerTotalMs !== 'number') return undefined;
     return parsed as BenchModelSpan;
   } catch {
@@ -349,7 +364,7 @@ export async function handleFixtureModelRequest(req: Request, options: FixtureSe
   }
 
   const requestReceivedPerf = performance.now();
-  const spanId = randomUUID();
+  const spanId = newUuid();
   const caseName = body.caseName;
   const cadence = body.cadence;
   const runId = body.runId;
@@ -436,4 +451,48 @@ export async function handleFixtureModelRequest(req: Request, options: FixtureSe
       [BENCH_FIXTURE_NONCE_HEADER]: BENCH_PROCESS_NONCE,
     },
   });
+}
+
+/**
+ * Fail-closed validation of an Eve `/info` response (`buildAgentInfoResponse` shape in Eve 0.83+)
+ * before sending any session or prompt POSTs in `--fixture-only` mode.
+ */
+export function assertFixtureAgentInfoPayload(
+  lane: BenchLane,
+  infoUrl: string,
+  data: any
+): { readonly agentName: string; readonly modelId: string } {
+  if (data?.kind !== 'eve-agent-info') {
+    throw new Error(`Fixture-only fail-closed: ${lane} at ${infoUrl} did not return eve-agent-info.`);
+  }
+  const routing = data?.agent?.model?.routing;
+  if (routing?.kind !== 'external' || routing?.provider !== BENCH_FIXTURE_PROVIDER) {
+    throw new Error(
+      `Fixture-only fail-closed: ${lane} at ${infoUrl} reports model routing ${JSON.stringify(routing ?? null)}, expected external provider ${JSON.stringify(BENCH_FIXTURE_PROVIDER)}.`
+    );
+  }
+  const expectedModelId = `${BENCH_FIXTURE_PROVIDER}/fixture-${lane.toLowerCase()}`;
+  const modelId = data?.agent?.model?.id;
+  if (modelId !== expectedModelId) {
+    throw new Error(
+      `Fixture-only fail-closed: ${lane} at ${infoUrl} reports model id ${JSON.stringify(modelId ?? null)}, expected ${JSON.stringify(expectedModelId)}.`
+    );
+  }
+  const staticTools = Array.isArray(data?.tools?.static) ? data.tools.static : null;
+  const dynamicTools = Array.isArray(data?.tools?.dynamic) ? data.tools.dynamic : null;
+  if (!staticTools || !dynamicTools) {
+    throw new Error(
+      `Fixture-only fail-closed: ${lane} at ${infoUrl} is missing tools.static/tools.dynamic arrays in eve-agent-info.`
+    );
+  }
+  const staticNames = staticTools.map((t: any) => t?.name).filter((n: unknown): n is string => typeof n === 'string');
+  if (staticNames.length !== 1 || staticNames[0] !== BENCH_SAFE_TOOL_NAME || dynamicTools.length !== 0) {
+    throw new Error(
+      `Fixture-only fail-closed: ${lane} at ${infoUrl} exposes static tools ${JSON.stringify(staticNames)} and ${dynamicTools.length} dynamic tools, expected fixture-only [${JSON.stringify(BENCH_SAFE_TOOL_NAME)}].`
+    );
+  }
+  return {
+    agentName: typeof data?.agent?.name === 'string' ? data.agent.name : lane,
+    modelId,
+  };
 }

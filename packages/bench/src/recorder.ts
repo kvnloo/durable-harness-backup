@@ -9,6 +9,8 @@ export interface SendReceipt {
    * lanes pay inside `start()`: a turn's clock starts after it.
    */
   notReadyMs?: number;
+  /** Number of `409 session_not_ready` retries performed before the message was accepted. */
+  notReadyRetries?: number;
 }
 
 /** What the benchmark needs from a place a session can run (a `DemoClient` fits). */
