@@ -117,7 +117,11 @@ export async function startLocalFixtureServer(options: FixtureServerOptions = {}
     url: `${origin}/api/bench/fixture/model`,
     token,
     requestCountsByRunId,
-    close: () => new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve()))),
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.closeAllConnections();
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
   };
 }
 
