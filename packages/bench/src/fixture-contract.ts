@@ -44,6 +44,7 @@
  */
 
 export const BENCH_FIXTURE_PROTOCOL = 'durable-harness-fixture-v1' as const;
+export const BENCH_FIXTURE_PROVIDER = 'bench-fixture' as const;
 export const BENCH_FIXTURE_HEADER = 'x-bench-fixture' as const;
 export const BENCH_FIXTURE_CLIENT_HEADER = 'x-bench-fixture-client' as const;
 export const BENCH_FIXTURE_TOKEN_HEADER = 'x-bench-fixture-token' as const;
@@ -450,4 +451,48 @@ export async function handleFixtureModelRequest(req: Request, options: FixtureSe
       [BENCH_FIXTURE_NONCE_HEADER]: BENCH_PROCESS_NONCE,
     },
   });
+}
+
+/**
+ * Fail-closed validation of an Eve `/info` response (`buildAgentInfoResponse` shape in Eve 0.83+)
+ * before sending any session or prompt POSTs in `--fixture-only` mode.
+ */
+export function assertFixtureAgentInfoPayload(
+  lane: BenchLane,
+  infoUrl: string,
+  data: any
+): { readonly agentName: string; readonly modelId: string } {
+  if (data?.kind !== 'eve-agent-info') {
+    throw new Error(`Fixture-only fail-closed: ${lane} at ${infoUrl} did not return eve-agent-info.`);
+  }
+  const routing = data?.agent?.model?.routing;
+  if (routing?.kind !== 'external' || routing?.provider !== BENCH_FIXTURE_PROVIDER) {
+    throw new Error(
+      `Fixture-only fail-closed: ${lane} at ${infoUrl} reports model routing ${JSON.stringify(routing ?? null)}, expected external provider ${JSON.stringify(BENCH_FIXTURE_PROVIDER)}.`
+    );
+  }
+  const expectedModelId = `${BENCH_FIXTURE_PROVIDER}/fixture-${lane.toLowerCase()}`;
+  const modelId = data?.agent?.model?.id;
+  if (modelId !== expectedModelId) {
+    throw new Error(
+      `Fixture-only fail-closed: ${lane} at ${infoUrl} reports model id ${JSON.stringify(modelId ?? null)}, expected ${JSON.stringify(expectedModelId)}.`
+    );
+  }
+  const staticTools = Array.isArray(data?.tools?.static) ? data.tools.static : null;
+  const dynamicTools = Array.isArray(data?.tools?.dynamic) ? data.tools.dynamic : null;
+  if (!staticTools || !dynamicTools) {
+    throw new Error(
+      `Fixture-only fail-closed: ${lane} at ${infoUrl} is missing tools.static/tools.dynamic arrays in eve-agent-info.`
+    );
+  }
+  const staticNames = staticTools.map((t: any) => t?.name).filter((n: unknown): n is string => typeof n === 'string');
+  if (staticNames.length !== 1 || staticNames[0] !== BENCH_SAFE_TOOL_NAME || dynamicTools.length !== 0) {
+    throw new Error(
+      `Fixture-only fail-closed: ${lane} at ${infoUrl} exposes static tools ${JSON.stringify(staticNames)} and ${dynamicTools.length} dynamic tools, expected fixture-only [${JSON.stringify(BENCH_SAFE_TOOL_NAME)}].`
+    );
+  }
+  return {
+    agentName: typeof data?.agent?.name === 'string' ? data.agent.name : lane,
+    modelId,
+  };
 }

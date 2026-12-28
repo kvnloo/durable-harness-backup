@@ -115,26 +115,20 @@ if (args.matrix === 'workflow' || args['fixture-only']) {
     }
   }
 
+  /** Fail-closed fetch wrapper: disallow redirects so a 307 can never route a fixture POST to a live/paid agent. */
+  const noRedirectFetch = (input, init) => fetch(input, { ...init, redirect: 'error' });
+
   /** Fail-closed check: confirm `/info` reports the fixture-only bench agent before any session/prompt POST. */
   async function assertFixtureAgentInfo(lane, laneOrigin, prefix) {
     const normalizedPrefix = prefix.replace(/\/+$/, '');
     const infoUrl = `${laneOrigin}${normalizedPrefix}/info`;
-    const r = await fetch(infoUrl, { headers: { accept: 'application/json', ...headers }, redirect: 'error' });
+    const r = await noRedirectFetch(infoUrl, { headers: { accept: 'application/json', ...headers } });
     if (!r.ok) {
       throw new Error(`Fixture-only fail-closed: ${lane} info endpoint ${infoUrl} returned HTTP ${r.status}`);
     }
     const data = await r.json().catch(() => null);
-    if (data?.kind !== 'eve-agent-info') {
-      throw new Error(`Fixture-only fail-closed: ${lane} at ${infoUrl} did not return eve-agent-info.`);
-    }
-    const toolEntries = Array.isArray(data?.tools?.entries) ? data.tools.entries : [];
-    const toolNames = toolEntries.map((t) => t?.name).filter((n) => typeof n === 'string');
-    if (toolNames.length !== 1 || toolNames[0] !== 'bench_noop') {
-      throw new Error(
-        `Fixture-only fail-closed: ${lane} at ${infoUrl} exposes tools ${JSON.stringify(toolNames)}, expected fixture-only ["bench_noop"].`
-      );
-    }
-    return { origin: new URL(laneOrigin).origin, prefix: normalizedPrefix, agentName: data?.agent?.name ?? lane };
+    const verified = bench.assertFixtureAgentInfoPayload(lane, infoUrl, data);
+    return { origin: new URL(laneOrigin).origin, prefix: normalizedPrefix, agentName: verified.agentName, model: verified.modelId };
   }
 
   let localFixture;
@@ -156,11 +150,11 @@ if (args.matrix === 'workflow' || args['fixture-only']) {
     }
     if (lanes.includes('W1')) {
       laneOrigins.W1 = await assertFixtureAgentInfo('W1', w1Origin, args['w1-prefix']);
-      clients.W1 = bench.eveClient({ origin: w1Origin, prefix: args['w1-prefix'], headers });
+      clients.W1 = bench.eveClient({ origin: w1Origin, prefix: args['w1-prefix'], headers, fetch: noRedirectFetch });
     }
     if (lanes.includes('W4')) {
       laneOrigins.W4 = await assertFixtureAgentInfo('W4', w4Origin, args['w4-prefix']);
-      clients.W4 = bench.eveClient({ origin: w4Origin, prefix: args['w4-prefix'], headers });
+      clients.W4 = bench.eveClient({ origin: w4Origin, prefix: args['w4-prefix'], headers, fetch: noRedirectFetch });
     }
 
     const report = await bench.runWorkflowMatrix({

@@ -55,6 +55,8 @@ export interface WorkflowMatrixSample {
     readonly toolEndToNextToolMinusModelSumMs?: number;
     readonly notReadyMs?: number;
   };
+  /** Individual same-process tool-end -> next-model-send gaps (ms) observed in this turn. */
+  readonly toolEndToNextModelSendGapsMs?: readonly number[];
   readonly modelCalls: number;
   readonly toolCalls: number;
   /** Distinct Vercel Workflow step IDs observed in this turn (0 for local `L`). */
@@ -419,6 +421,7 @@ async function runSingleSample(args: {
           : {}),
         ...(args.lane !== 'L' ? { notReadyMs } : {}),
       },
+      ...(sameProcGaps.length > 0 ? { toolEndToNextModelSendGapsMs: sameProcGaps.map(round3) } : {}),
       modelCalls: modelSpans.length,
       toolCalls: toolSpans.length,
       workflowSteps: stepIds.size,
@@ -529,6 +532,11 @@ export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise
             const sum = summarizeWithP95(vals);
             if (sum) out[key] = sum;
           }
+          const individualGaps = subset
+            .flatMap((s) => s.toolEndToNextModelSendGapsMs ?? [])
+            .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+          const gapSum = summarizeWithP95(individualGaps);
+          if (gapSum) out.toolEndToNextModelSendGapMs = gapSum;
           return out;
         };
         const stats = summarizeMetricMap(okSamples);
@@ -546,9 +554,9 @@ export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise
           warmHits: warmOkSamples.length,
           uniqueCallerNonces: new Set(okSamples.flatMap((s) => s.callerProcessNonces)).size,
           uniqueFixtureNonces: new Set(okSamples.flatMap((s) => s.fixtureProcessNonces)).size,
-          reconnectVerifiedCount: okSamples.filter((s) => s.reconnectStatus === 'verified').length,
-          reconnectFailedCount: okSamples.filter((s) => s.reconnectStatus === 'failed').length,
-          reconnectSkippedCount: okSamples.filter((s) => s.reconnectStatus === 'skipped').length,
+          reconnectVerifiedCount: cellSamples.filter((s) => s.reconnectStatus === 'verified').length,
+          reconnectFailedCount: cellSamples.filter((s) => s.reconnectStatus === 'failed').length,
+          reconnectSkippedCount: cellSamples.filter((s) => s.reconnectStatus === 'skipped').length,
           workflowStepsP50: stepsSorted.length ? Math.round(quantile(stepsSorted, 0.5)) : 0,
           workflowStepsMax: stepsSorted.length ? stepsSorted.at(-1)! : 0,
           totalRetriedSteps: okSamples.reduce((a, s) => a + s.retriedSteps, 0),
@@ -661,15 +669,15 @@ export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise
         });
       }
 
-      // 3. tool-10 warm tool-end to next-model send gap (p50 <= 10 ms, p95 <= 25 ms)
+      // 3. tool-10 warm individual tool-end to next-model send gaps (p50 <= 10 ms, p95 <= 25 ms)
       const tool10 = summaries.find((s) => s.cadence === cadence && s.caseName === 'tool-10' && s.lane === lane);
-      if (tool10?.warmStats.toolEndToNextModelSendP50Ms) {
-        const p50 = tool10.warmStats.toolEndToNextModelSendP50Ms.p50;
-        const p95 = tool10.warmStats.toolEndToNextModelSendP50Ms.p95 ?? tool10.warmStats.toolEndToNextModelSendP50Ms.p90;
+      if (tool10?.warmStats.toolEndToNextModelSendGapMs) {
+        const p50 = tool10.warmStats.toolEndToNextModelSendGapMs.p50;
+        const p95 = tool10.warmStats.toolEndToNextModelSendGapMs.p95 ?? tool10.warmStats.toolEndToNextModelSendGapMs.p90;
         const pass = p50 <= 10 && p95 <= 25;
         checks.push({
           name: `tool-10/${cadence} tool-end to next-model send`,
-          measured: `p50 ${p50} ms, p95 ${p95} ms (warm n=${tool10.warmStats.toolEndToNextModelSendP50Ms.n})`,
+          measured: `p50 ${p50} ms, p95 ${p95} ms (warm gaps n=${tool10.warmStats.toolEndToNextModelSendGapMs.n})`,
           target: 'p50 ≤ 10 ms, p95 ≤ 25 ms',
           status: pass ? 'pass' : 'fail',
           pass,
@@ -727,24 +735,24 @@ export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise
       }
     }
 
-    // 6. Recoverable terminal event verification across all required cells for this lane.
+    // 6. Recoverable terminal event verification across all scheduled samples for this lane.
     const laneCells = summaries.filter((s) => s.lane === lane);
-    const totalOk = laneCells.reduce((a, c) => a + c.ok, 0);
+    const totalScheduled = laneCells.reduce((a, c) => a + c.n, 0);
     const totalVerified = laneCells.reduce((a, c) => a + c.reconnectVerifiedCount, 0);
     const totalFailed = laneCells.reduce((a, c) => a + c.reconnectFailedCount, 0);
     const totalSkipped = laneCells.reduce((a, c) => a + c.reconnectSkippedCount, 0);
     if (totalFailed > 0) {
       checks.push({
         name: 'durable reconnect recovery',
-        measured: `failed=${totalFailed}, verified=${totalVerified}/${totalOk}, skipped=${totalSkipped}`,
+        measured: `failed=${totalFailed}, verified=${totalVerified}/${totalScheduled}, skipped=${totalSkipped}`,
         target: '100% verified (0 failed, 0 skipped)',
         status: 'fail',
         pass: false,
       });
-    } else if (totalOk === 0 || totalSkipped > 0 || totalVerified < totalOk) {
+    } else if (totalScheduled === 0 || totalSkipped > 0 || totalVerified < totalScheduled) {
       checks.push({
         name: 'durable reconnect recovery',
-        measured: `insufficient recovery proof (verified=${totalVerified}/${totalOk}, skipped=${totalSkipped})`,
+        measured: `insufficient recovery proof (verified=${totalVerified}/${totalScheduled}, skipped=${totalSkipped})`,
         target: '100% verified (0 failed, 0 skipped)',
         status: 'insufficient_data',
         pass: false,
@@ -752,7 +760,7 @@ export async function runWorkflowMatrix(options: WorkflowMatrixOptions): Promise
     } else {
       checks.push({
         name: 'durable reconnect recovery',
-        measured: `verified=${totalVerified}/${totalOk}`,
+        measured: `verified=${totalVerified}/${totalScheduled}`,
         target: '100% verified (0 failed, 0 skipped)',
         status: 'pass',
         pass: true,
